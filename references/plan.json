@@ -1,0 +1,33 @@
+{
+  "style_source": "inputs/visual.json",
+  "config": "series.json",
+  "map_out": "mapping.json",
+  "roles": {
+    "box": {"fill": "$style.surface", "stroke": "$style.edge", "stroke-width": 2, "rx": 8},
+    "label": {"fill": "$style.ink", "font-family": "$style.font", "font-size": "$style.size"},
+    "arrow": {"fill": "none", "stroke": "$style.edge", "stroke-width": 2}
+  },
+  "rules": [
+    {"select": ".box", "role": "box"},
+    {"select": ".label", "role": "label"},
+    {"select": ".connection", "role": "arrow"},
+    {"select": "marker path", "set": {"fill": "$style.edge"}}
+  ],
+  "bindings": {"observe": "sensor"},
+  "assets": {"sensor": {"src": "inputs/sensor.svg", "origin": "provided", "count": 2}},
+  "pixels": {"scale": 2},
+  "figures": [
+    {
+      "id": "overview", "src": "inputs/overview.svg", "svg": "overview.svg", "png": "overview.png",
+      "counts": {"g.node": 3, ".connection": 2, "text.label": 3},
+      "orientation": "left-to-right",
+      "places": [{"stage": "observe", "select": "#detector-slot", "pad": 2}]
+    },
+    {
+      "id": "detail", "src": "inputs/detail.svg", "svg": "detail.svg", "png": "detail.png",
+      "counts": {"g.node": 2, ".connection": 1, "text.label": 2},
+      "orientation": "top-to-bottom",
+      "places": [{"stage": "observe", "mode": "append", "select": "#measurement", "box": [6, 8, 48, 48]}]
+    }
+  ]
+}

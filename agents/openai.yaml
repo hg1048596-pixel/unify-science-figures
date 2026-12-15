@@ -1,0 +1,4 @@
+interface:
+  display_name: "系列科研图统一"
+  short_description: "复用指定素材，统一系列图的配色、线条与字体，保留原始科学内容"
+  default_prompt: "请用 $unify-science-figures 统一这组科研图，保留各图的内容和方向，交付可编辑图稿及可复用配置。"
