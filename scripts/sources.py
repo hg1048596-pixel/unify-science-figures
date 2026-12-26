@@ -92,9 +92,12 @@ def role_options(style, guide):
         for k, v in guide.items()
         if k
         in (
+            "legend_rules",
+            "term_columns",
             "selectors",
             "labels",
             "glyph_box",
+            "stage_sizes",
             "icon_boxes",
             "term_mode",
             "preview",
@@ -103,6 +106,7 @@ def role_options(style, guide):
             "join_plain_spans",
             "master_px",
             "style_keys",
+            "reviewed_style",
             "frame_shape",
             "insets",
         )
@@ -163,6 +167,10 @@ def shape_frame(e, ix, wanted):
 def source_tree(file, ident, guide, style, terms):
     """Make a working copy. A pictured icon must use replacement, never an overlaid second copy."""
     ix = tree(file)
+    from rules import preserve, auto_bounds
+
+    preserve(ix, guide)
+    auto_bounds(ix, ident, guide)
     opts = role_options(style, guide)
     shapes = opts.get("frame_shape")
     insets = opts.get("insets", {})
@@ -240,7 +248,10 @@ def source_tree(file, ident, guide, style, terms):
 def describe(root, case, guide):
     files = {k: resource(root, case, guide, k) for k in ("style", "terms", "assets")}
     style = read_json(files["style"])
+    ledger = {}
+    read_style(style, guide.get("style_keys"), ledger=ledger)
     return {
+        "field_review": ledger,
         "sources": {
             k: str(v.relative_to(Path(root).resolve())) if v else None
             for k, v in files.items()

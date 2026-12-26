@@ -46,26 +46,26 @@ ROLE = {
     "node": "node station stage process step module card",
     "frame": "frame box panel node-box node-bg stage-box container node-shape",
     "slot": "slot icon-slot placeholder asset-slot",
-    "icon": "icon glyph symbol pictogram",
+    "icon": "icon glyph symbol pictogram artwork node-icon asset-icon illustration",
     "route": "edge link line route connector connection arrow flow flow-line",
     "paper": "bg background paper canvas",
     "accent": "rule accent accent-line",
 }
 STYLE_KEYS = {
     "label.font-family": "typography.font_family typography.family fonts.family font.family type.family font_family fontFamily font",
-    "label.font-size": "typography.font_size typography.font_size_px typography.size typography.label_size type.label_px font.size font_size fontSize label_size label_font_size font_size_px label",
+    "label.font-size": "typography.font_size typography.font_size_px typography.size typography.label_size type.label_px font.size font.size_px fonts.size_px typography.label_size_px font_size fontSize label_size label_font_size font_size_px label",
     "label.font-weight": "typography.weight font.weight font_weight fontWeight",
     "label.fill": "colors.ink colors.text colors.text_color palette.text palette.ink palette.label text_color font_color label_color ink text",
     "heading.font-size": "type.heading_px typography.title_size title_font_size heading_size title_size",
     "note.font-size": "type.note_px typography.note_size note_size",
     "note.fill": "colors.muted palette.muted note_color",
     "kicker.fill": "colors.teal accent",
-    "frame.fill": "colors.pale colors.node_fill colors.node palette.node_fill palette.fill palette.node palette.surface node_fill nodeFill box_fill fill surface",
-    "frame.stroke": "colors.line colors.node_stroke palette.node_stroke palette.stroke palette.outline palette.border colors.border stroke_color node_stroke nodeStroke border_color box_stroke outline",
-    "frame.stroke-width": "node_stroke_width border_width stroke_width_px stroke_width strokeWidth line_width",
-    "frame.rx": "radius corner_radius corner_radius_px border_radius node_radius node_rx",
+    "frame.fill": "colors.pale colors.node_fill colors.node palette.node_fill palette.fill palette.node palette.surface node_fill node_fill_color nodeFill box_fill fill surface",
+    "frame.stroke": "colors.line colors.node_stroke palette.node_stroke palette.stroke palette.outline palette.border colors.border stroke_color node_border_color node_stroke nodeStroke border_color box_stroke outline",
+    "frame.stroke-width": "node_stroke_width node_stroke_width_px node_border_width node_border_width_px border_width border_width_px",
+    "frame.rx": "radius radius_px corner_radius corner_radius_px border_radius node_radius node_rx",
     "route.stroke": "colors.teal colors.arrow colors.edge palette.arrow palette.connector palette.edge palette.line arrow_color connector_color edge_color line_color arrow_stroke line",
-    "route.stroke-width": "arrow_width edge_width stroke_width_px stroke_width strokeWidth line_width",
+    "route.stroke-width": "arrow_width arrow_width_px edge_width edge_width_px connector_width connector_width_px arrow_stroke_width arrow_stroke_width_px",
     "paper.fill": "colors.paper colors.background palette.background background background_color paper",
 }
 PROPS = {
@@ -116,19 +116,58 @@ def style_leaf(raw, path):
     return obj
 
 
-def read_style(raw, aliases=None):
+def style_paths(raw):
+    for key, val in raw.items():
+        if isinstance(val, dict):
+            for suffix, item in style_paths(val):
+                yield key + "." + suffix, item
+        else:
+            yield key, val
+
+
+def plain_run(ix, e):
+    for node in [e, *ix.ancestors(e)]:
+        if tag(node) != "tspan":
+            break
+        if (
+            prop(node, "baseline-shift") not in (None, "baseline", "0", "0px")
+            or node.get("dy") not in (None, "0", "0px")
+            or names(node).intersection({"sup", "sub", "superscript", "subscript"})
+        ):
+            return False
+    return True
+
+
+def read_style(raw, aliases=None, *, ledger=None):
     """Only scalar source leaves can set paint. Unknown keys remain in the profile for review."""
+    hints = aliases or {}
     roles = {}
-    for field, candidates in STYLE_KEYS.items():
-        r, k = field.split(".")
-        for path in candidates.split():
-            v = style_leaf(raw, path)
-            if isinstance(v, (str, int, float)) and not isinstance(v, bool):
-                if k == "font-size" and not re.fullmatch(r"[\d.]+(?:px|pt)?", str(v)):
-                    continue
-                roles.setdefault(r, {})[k] = v
-                break
-    for base in [raw, raw.get("styles", {}), raw.get("roles", {})]:
+    entries = {}
+
+    def put(role, propname, key, value, priority):
+        if propname not in PROPS or type(value) not in (str, int, float):
+            return
+        if propname in ("font-size", "stroke-width", "rx", "ry") and not re.fullmatch(
+            r"[\d.]+(?:px|pt|mm|cm|in)?", str(value)
+        ):
+            return
+        entries.setdefault(role + "." + propname, {})[key] = (priority, value)
+
+    def norm(key):
+        return re.sub(r"[-_ ]", "", key.casefold())
+
+    leaves = dict(style_paths(raw))
+    for key, val in leaves.items():
+        for field, candidates in STYLE_KEYS.items():
+            if norm(key) in {norm(p) for p in candidates.split()}:
+                put(*field.split("."), key, val, 2)
+        if norm(key) in ("linewidth", "strokewidth", "strokewidthpx", "linewidthpx"):
+            for role in ("route", "frame"):
+                put(role, "stroke-width", key, val, 1)
+        if norm(key) == "stroke":
+            put("route", "stroke-width", key, val, 1)
+    for prefix in ["", "styles", "roles"]:
+        base = raw.get(prefix, {}) if prefix else raw
         if not isinstance(base, dict):
             continue
         for label, attrs in base.items():
@@ -146,6 +185,10 @@ def read_style(raw, aliases=None):
                 "background": "paper",
                 "glyph": "icon",
                 "arrowhead": "tip",
+                "labels": "label",
+                "nodes": "frame",
+                "edges": "route",
+                "nodeLabel": "label",
             }.get(label, label)
             if name not in set(ROLE) | {"tip"}:
                 continue
@@ -154,30 +197,83 @@ def read_style(raw, aliases=None):
                 key = {
                     "color": "stroke" if name == "route" else "fill",
                     "font-size-px": "font-size",
+                    "size-px": "font-size",
                     "text-color": "fill",
                     "border-color": "stroke",
+                    "stroke-color": "stroke",
+                    "fill-color": "fill",
+                    "line-width": "stroke-width",
+                    "width": "stroke-width" if name == "route" else "width",
+                    "width-px": "stroke-width" if name == "route" else "width",
+                    "border-width": "stroke-width",
+                    "border-width-px": "stroke-width",
                     "stroke-width-px": "stroke-width",
                     "corner-radius": "rx",
+                    "corner-radius-px": "rx",
                     "radius": "rx",
                     "family": "font-family",
                     "size": "font-size",
                     "weight": "font-weight",
                 }.get(key, key)
-                if (
-                    key in PROPS
-                    and isinstance(v, (str, int, float))
-                    and not isinstance(v, bool)
+                if name == "frame" and re.sub("[-_]", "", k.lower()) == "textcolor":
+                    put(
+                        "label",
+                        "fill",
+                        ".".join(filter(None, [prefix, label, k])),
+                        v,
+                        3,
+                    )
+                elif name == "frame" and key in (
+                    "font-size",
+                    "font-family",
+                    "font-weight",
                 ):
-                    roles.setdefault(name, {})[key] = v
-    for key, path in (aliases or {}).items():
-        role, propname = key.split(".")
-        value = dotted(raw, path)
+                    put("label", key, ".".join(filter(None, [prefix, label, k])), v, 3)
+                else:
+                    put(name, key, ".".join(filter(None, [prefix, label, k])), v, 3)
+    for dest, path in hints.items():
+        role, propname = dest.split(".")
         check(
-            propname in PROPS and isinstance(value, (str, int, float)),
-            f"missing style leaf {path}",
+            role in set(ROLE) | {"tip"} and path in leaves and propname in PROPS,
+            f"missing style leaf or property {dest} from {path}",
         )
-        prior = roles.setdefault(role, {}).setdefault(propname, value)
-        check(prior == value, f"ambiguous style for {key}")
+        put(role, propname, path, leaves[path], 5)
+        check(path in entries.get(dest, {}), f"incompatible style leaf {path}")
+    used = set()
+    for dest, options in entries.items():
+        high = max(pr for pr, _ in options.values())
+        candidates = [(k, v) for k, (pr, v) in options.items() if pr == high]
+        chosen, value = candidates[0]
+        check(
+            all(v == value for _, v in candidates),
+            f"conflicting {dest}: {candidates}. Resolve by explicit style_keys with task evidence.",
+        )
+        if dest in hints:
+            check(
+                all(
+                    pr <= 1 or other == value or k == chosen
+                    for k, (pr, other) in options.items()
+                ),
+                f"conflicting explicit sources for {dest}: {list(options)}",
+            )
+        role, key = dest.split(".")
+        roles.setdefault(role, {})[key] = value
+        used.update(options)
+        if ledger is not None:
+            ledger.setdefault("resolved", {})[dest] = {
+                "source": chosen,
+                "value": value,
+                "other_inputs": [k for k in options if k != chosen],
+            }
+    if ledger is not None:
+        ledger["unmapped"] = {
+            k: v
+            for k, v in leaves.items()
+            if k not in used
+            and not k.startswith(("states.", "preview."))
+            and k not in {"size_space", "geometry_equivalence"}
+            and not k.endswith(".shape")
+        }
     for k in ["note", "heading", "kicker"]:
         if roles.get("label"):
             roles[k] = {**roles["label"], **roles.get(k, {})}
@@ -195,10 +291,37 @@ def read_style(raw, aliases=None):
     return roles
 
 
+def asset_fields(item):
+    if not isinstance(item, dict):
+        return item
+    keys = {
+        "stageid": "stage",
+        "stagename": "stage",
+        "objectid": "stage",
+        "assetid": "asset_id",
+        "assetpath": "asset_path",
+        "figureid": "figure_id",
+        "quantity": "count",
+        "requiredcount": "count",
+        "usagecount": "count",
+        "数量": "count",
+        "次数": "count",
+        "阶段": "stage",
+        "素材": "asset_id",
+        "图号": "figure_id",
+    }
+    output = {}
+    for k, v in item.items():
+        name = keys.get(re.sub("[-_ ]", "", k.casefold()), k)
+        check(output.setdefault(name, v) == v, f"conflicting asset declarations at {k}")
+    return output
+
+
 def art_map(raw):
     pairs, files = {}, {}
 
     def add(stage, val):
+        val = asset_fields(val)
         if isinstance(val, dict):
             src = next(
                 (
@@ -244,9 +367,10 @@ def art_map(raw):
                 if isinstance(v, str):
                     files[k] = v
                 elif isinstance(v, dict):
-                    add(v.get("stage", v.get("stage_id")), dict(v, asset_id=k))
+                    add(asset_fields(v).get("stage"), dict(v, asset_id=k))
         elif isinstance(assets, list):
             for item in assets:
+                item = asset_fields(item)
                 if isinstance(item, dict):
                     add(
                         item.get("stage", item.get("stage_id", item.get("label"))), item
@@ -297,6 +421,7 @@ def art_map(raw):
             add(k, v)
     elif isinstance(m, list):
         for item in m:
+            item = asset_fields(item)
             key = next(
                 (
                     item[k]
@@ -311,36 +436,92 @@ def art_map(raw):
     return pairs, files
 
 
-def term_rows(path):
+def term_rows(path, columns=None):
     if not path:
         return []
+
+    def norm(s):
+        return re.sub(r"[\s_\-]", "", s.casefold())
+
     with path.open(encoding="utf-8-sig", newline="") as f:
         head = f.readline()
         f.seek(0)
         rows = csv.DictReader(f, delimiter="\t" if "\t" in head else ",")
-        cols = {k.lower().strip(): k for k in rows.fieldnames or ()}
-
-        def pick(s):
-            return next((cols[k] for k in s.split() if k in cols), None)
-
-        a = pick(
-            "old from source original raw variant old_term source_term alias before 原词 原术语"
+        cols = {norm(k): k for k in rows.fieldnames or ()}
+        check(
+            len(cols) == len(rows.fieldnames or ()),
+            "ambiguous duplicate terminology headers",
         )
-        b = pick(
-            "new to target canonical preferred standard new_term target_term replacement after standard_term 标准术语 规范词"
+
+        def pick(kind, names):
+            matches = {cols[norm(k)] for k in names.split() if norm(k) in cols}
+            if columns and kind in columns:
+                check(columns[kind] in cols.values(), f"unknown {kind} column")
+                matches.add(columns[kind])
+            check(len(matches) <= 1, f"conflicting columns for {kind}: {matches}")
+            return next(iter(matches), None)
+
+        keys = {
+            "from": pick(
+                "from",
+                "old from source original raw variant old_term source_term alias before 原词 原术语 原文 原名称 旧名称 旧术语 原始术语",
+            ),
+            "to": pick(
+                "to",
+                "new to target canonical preferred standard new_term target_term replacement after standard_term 标准术语 规范词 规范术语 目标词 统一术语 新名称 标准名称 标准词 规范名称",
+            ),
+            "scope": pick(
+                "scope",
+                "scope role applies_to text_role target_role 作用域 适用范围 范围 角色 适用角色 对象类型",
+            ),
+            "figure": pick(
+                "figure",
+                "figure figure_id panel panel_id page page_id diagram_id 图号 图编号 适用图号 页码 图ID 限定图号",
+            ),
+        }
+        check(keys["from"] and keys["to"], "unrecognized terminology columns")
+        picked = [x for x in keys.values() if x]
+        check(len(picked) == len(set(picked)), "one column assigned two glossary roles")
+        ignored = {
+            norm(k)
+            for k in "notes note description comment comments memo 备注 说明".split()
+        }
+        extras = [
+            k
+            for k in cols.values()
+            if k not in keys.values() and norm(k) not in ignored
+        ]
+        check(
+            not extras,
+            f"unresolved glossary columns {extras}. Map term_columns before editing",
         )
-        check(a and b, "unrecognized terminology columns")
         items = []
         for row in rows:
-            check(row[a] and row[b], "empty terminology row")
-            items.append(
-                {
-                    "from": row[a],
-                    "to": row[b],
-                    "scope": row.get(pick("scope role"), "") or "",
-                    "figure": row.get(pick("figure figure_id panel"), "") or "",
-                }
+            check(
+                None not in row and None not in row.values(),
+                "incomplete terminology row",
             )
+            item = {k: (row[v].strip() if v else "") for k, v in keys.items()}
+            check(item["from"] and item["to"], "empty terminology row")
+            item["scope"] = {
+                "节点": "label",
+                "节点标签": "label",
+                "节点名称": "label",
+                "标签": "label",
+                "标题": "heading",
+                "title": "heading",
+                "图例": "legend",
+                "注释": "note",
+                "全部": "*",
+            }.get(item["scope"], item["scope"])
+            if item["figure"].lower() in ("all", "全部", "所有"):
+                item["figure"] = "*"
+            for ident in re.split("[,，;；、|]", item["figure"]):
+                check(
+                    not item["figure"] or ident.strip(),
+                    "empty figure in restricted list",
+                )
+                items.append(dict(item, figure=ident.strip()))
         return items
 
 
@@ -350,10 +531,12 @@ def translate(value, terms, role, figure, mode="exact"):
         allowed |= {"node", "stage", "node_label", "node-label", "labels"}
     pairs = {}
     for entry in terms:
-        if entry["scope"].lower() not in allowed or entry["figure"] not in (
+        if entry["scope"].lower() not in allowed or str(
+            entry["figure"]
+        ).casefold() not in (
             "",
             "*",
-            str(figure),
+            str(figure).casefold(),
         ):
             continue
         a, b = entry["from"], entry["to"]

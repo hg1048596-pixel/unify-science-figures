@@ -65,7 +65,14 @@ def change(a):
         }
         for i in ids
     ]
+    from finish import preflight, resolve_notes, finish_files, check_ledger
+
+    if "preview" in p["options"]:
+        guide.setdefault("preview", p["options"]["preview"])
     c = destinations(case, rows, guide)
+    preflight(c, guide)
+    check_ledger(p, prior)
+    check(not c["attachments"], "regenerate attached files against original sources")
     old = {r["id"]: r for r in p["panel_history"]}
     graphs = {g["figure"]: g for g in p["graphs"]}
     prior_data = {}
@@ -152,8 +159,9 @@ def change(a):
         files[c["mapping"]] = json_bytes(atlas)
     files[c["config"]] = json_bytes(p)
     idx = expected_result(c, guide)
-    files["result.json"] = json_bytes(idx)
+    finish_files(c, guide, None, p, files)
     status = check_contract(case, idx, set(files))
+    resolve_notes(status, c, guide)
     check(
         not status["manual_review"],
         f"inspect the full contract: {status['manual_review']}",

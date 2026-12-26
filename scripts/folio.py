@@ -12,11 +12,12 @@ from pathlib import Path
 
 from appearance import local_patch, prop, target_scale
 from branches import apply_shared
-from contract import expected_result, spec, working_set
+from contract import spec, working_set
 from deliver import deliver
 from labels import standardize
 from masters import extract
 from originals import (
+    plain_run,
     art_map,
     check_scientific_palette,
     coded,
@@ -33,6 +34,7 @@ from originals import (
 )
 from preview import render, render_size
 from provenance import classify, drawing
+from rules import prepare, model_records
 from relations import PROFILE, READABLE, check_extension, graph, locate, palette
 from sources import resource, role_options, source_tree
 from svgkit import (
@@ -105,7 +107,9 @@ def profile_for(root, c, guide, art=None):
     style = read_json(st)
     roles = read_style(style, guide.get("style_keys"))
     check(roles, "no paint identified. Map source keys with style_keys")
-    terms = term_rows(resource(root, c["case"], guide, "terms"))
+    terms = term_rows(
+        resource(root, c["case"], guide, "terms"), guide.get("term_columns")
+    )
     mapping = resource(root, c["case"], guide, "assets")
     original_map = read_json(mapping) if mapping else {}
     bindings, files = art_map(original_map)
@@ -165,7 +169,8 @@ def profile_for(root, c, guide, art=None):
             ):
                 continue
             check(
-                roles_in[e] == "icon" or info.get("approved_master"),
+                (roles_in[e] == "icon" and not e.get("data-placeholder"))
+                or info.get("approved_master"),
                 f"{stage!r} has no approved artwork. Link the correct source.",
             )
             box = slot_box(ix, e, info, guide)
@@ -228,9 +233,9 @@ def profile_for(root, c, guide, art=None):
     }
 
 
-def frame_for(ix, e, info, guide):
+def frame_for(ix, e, info, guide, stage):
     x, y, w, h = slot_box(ix, e, info, guide)
-    px = guide.get("master_px")
+    px = guide.get("master_px") or guide.get("stage_sizes", {}).get(stage)
     if px is not None:
         d = float(px) / target_scale(ix, e)
         check(d <= min(w, h) + 1e-6, "master too big for source slot")
@@ -298,17 +303,20 @@ def redraw(file, ident, profile, guide, engine, png=True):
                         k: v
                         for k, v in patch.items()
                         if prop(span, k) is not None
-                        and k in ("fill", "font-family", "font-weight")
+                        and (
+                            k in ("fill", "font-family", "font-weight")
+                            or (k == "font-size" and plain_run(ix, span))
+                        )
                         and (k != "fill" or not coded(ix, span) or span in overrides)
                     }
                     if updates:
-                        paint(span, updates)
+                        paint(span, local_patch(ix, span, updates, space, None))
     used = []
     for number, (e, stage, label, info) in enumerate(hits, 1):
         check(stage in bindings, f"unrecognized stage {stage}. Confirm new master.")
         key = bindings[stage]
         a = profile["masters"][key]
-        box = frame_for(ix, e, info, guide)
+        box = frame_for(ix, e, info, guide, stage)
         prefix = "part-" + str(number) + "-" + a["sha256"][:10]
         icon = make_icon(
             recover(a),
@@ -372,7 +380,39 @@ def page_index(rows, files):
 
 
 def generate(root, c, guide, art, engine, *, draft=False):
+    refs = model_records(c["case"], guide, art, draft=draft)
     p = profile_for(root, c, guide, art)
+    p["reference_events"] = refs
+    p["evidence"] = {
+        "files": guide.get("_inputs", {}),
+        "style_fields": guide.get("_styles", {}),
+        "reviewed": guide.get("reviewed_style", {}),
+    }
+    p["model_policy"] = guide.get("_model", "optional")
+    p["source_choices"] = guide.get("master_panels", {})
+    p["locked_panels"] = guide.get("locked_panels", [])
+    p["adaptation"] = {
+        k: v
+        for k, v in guide.items()
+        if k
+        in {
+            "instances",
+            "empty_slots",
+            "labels",
+            "selectors",
+            "style_keys",
+            "term_columns",
+            "state_colors",
+            "master_panels",
+            "master_px",
+            "glyph_box",
+            "icon_boxes",
+            "insets",
+            "frame_shape",
+            "locked_panels",
+            "term_mode",
+        }
+    }
     files = {}
     rows = []
     for row in c["rows"]:
@@ -445,7 +485,9 @@ def generate(root, c, guide, art, engine, *, draft=False):
     p["content_sha256"] = profile_fingerprint(p)
     files[c["config"]] = json_bytes(p)
     if not draft:
-        files["result.json"] = json_bytes(expected_result(c, guide))
+        from finish import finish_files
+
+        finish_files(c, guide, art, p, files)
     return files
 
 
@@ -552,7 +594,7 @@ def extend(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["inspect", "run", "verify", "extend", "draft"]
+        "action", choices=["inspect", "run", "verify", "extend", "draft", "finalize"]
     )
     parser.add_argument("--input", type=Path, default=Path("/input"))
     parser.add_argument("--output", type=Path, default=Path("/app/output"))
@@ -574,6 +616,21 @@ def main():
     check(not a.require_distinct, "--require-distinct is only for extend")
     guide = read_json(a.adapt) if a.adapt else {}
     a.work.mkdir(parents=True, exist_ok=True)
+    from contract import source_rows
+
+    raw_case, raw_rows = source_rows(a.input, guide)
+    guide = prepare(a.input, raw_case, raw_rows, guide)
+    write_json(
+        a.work / "requirements.json",
+        {
+            "figures": raw_rows,
+            "model_policy": guide["_model"],
+            "legend_rules": guide.get("legend_rules", {}),
+            "styles": guide["_styles"],
+            "masters": guide.get("master_panels", {}),
+            "locked": guide["locked_panels"],
+        },
+    )
     if a.action == "inspect":
         from series import scan
         from sources import describe
@@ -582,6 +639,16 @@ def main():
         case = read_json(under(a.input, "case.json"))
         write_json(a.work / "style_review.json", describe(a.input, case, guide))
         c = spec(a.input, guide)
+        from finish import preflight
+
+        c["model_policy"] = guide["_model"]
+        c["future_terms"] = guide.get("_future_terms", [])
+        c["master_panels"] = guide.get("master_panels", {})
+        c["unmapped"] = guide["_styles"]["unmapped"]
+        try:
+            c["review"] = preflight(c, guide)
+        except ValueError as error:
+            c["review"] = [str(error)]
         print(
             json.dumps(
                 {k: v for k, v in c.items() if k not in {"case", "schema"}},
@@ -630,8 +697,15 @@ def main():
         )
         return
     c = spec(a.input, guide)
-    if a.action == "run":
-        files = generate(a.input, c, guide, a.art, a.engine)
+    if a.action in ("run", "finalize"):
+        from finish import preflight, from_draft
+
+        preflight(c, guide)
+        files = (
+            from_draft(a.work / "draft", a.input, c, guide, a.art)
+            if a.action == "finalize"
+            else generate(a.input, c, guide, a.art, a.engine)
+        )
         with tempfile.TemporaryDirectory(dir=a.work) as temp:
             draft = Path(temp) / "draft"
             deliver(files, draft)
@@ -642,9 +716,10 @@ def main():
                 check(
                     under(a.output, path).read_bytes() == blob, "changed after delivery"
                 )
-    outcome = verify(a.input, a.output, guide, a.engine, a.art)
+    if a.action == "verify":
+        outcome = verify(a.input, a.output, guide, a.engine, a.art)
     outcome["scope"] = (
-        "已读回本批交付文件。此命令未验证独立新稿，未执行人工目视或生图调用。"
+        "已按原稿、合同与最终文件复核。工具回执只做内容核对。请另查调用日志、新稿复用与目视效果。"
     )
     write_json(a.work / "verification.json", outcome)
     print(

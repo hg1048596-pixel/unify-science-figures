@@ -114,6 +114,9 @@ def source_rows(root, guide):
                     "source",
                     "source_svg",
                     "input_svg",
+                    "source_file",
+                    "svg_path",
+                    "input_path",
                     "file",
                     "path",
                     "svg",
@@ -128,11 +131,17 @@ def source_rows(root, guide):
             "id",
             item.get(
                 "figure_id",
-                re.sub(
-                    r"^(?:series|figure|panel|fig)[_-]",
-                    "",
-                    Path(src).stem,
-                    flags=re.IGNORECASE,
+                item.get(
+                    "figureId",
+                    item.get(
+                        "panel_id",
+                        re.sub(
+                            r"^(?:series|figure|panel|fig)[_-]",
+                            "",
+                            Path(src).stem,
+                            flags=re.IGNORECASE,
+                        ),
+                    ),
                 ),
             ),
         )
@@ -161,8 +170,21 @@ def destinations(case, rows, guide):
         isinstance(contract, dict) and "case_id" in case,
         "read case_id and output_contract",
     )
-    files, fields, schemas, _ = requirements(contract)
+    files, fields, schemas, notes = requirements(contract)
     files.remove("result.json")
+    supplemental = guide.get("attachments", {})
+    check(
+        isinstance(supplemental, dict) and set(supplemental) <= set(files),
+        "attachments must be declared by the contract",
+    )
+    files = [f for f in files if f not in supplemental]
+    audit_text = [
+        f
+        for f in files
+        if Path(f).stem.lower() in {"audit", "verification", "review"}
+        and Path(f).suffix.lower() in {".md", ".txt"}
+    ]
+    files = [f for f in files if f not in audit_text]
     schema = output_shape(fields, schemas[0][1] if schemas else None)
     roles = required_roles(schema, guide)
 
@@ -230,6 +252,8 @@ def destinations(case, rows, guide):
     deliveries = (
         [r[k] for r in rows for k in ("svg", "png") if k in r]
         + [config]
+        + audit_text
+        + list(supplemental)
         + ([mapping] if mapping else [])
     )
     check(
@@ -249,6 +273,9 @@ def destinations(case, rows, guide):
         "fields": fields,
         "schema": schema,
         "files": deliveries,
+        "audit_text": audit_text,
+        "attachments": supplemental,
+        "review": sorted(notes),
     }
 
 
@@ -279,6 +306,18 @@ def expected_result(contract, guide):
             )
             check(success, "no declared success value")
             return success
+        if (
+            key in {"status", "state"}
+            and "const" not in schema
+            and schema.get("type", "string") == "string"
+        ):
+            return "success"
+        if (
+            label in guide.get("metadata", {})
+            and kind not in ("id", "figures", "svg", "png", "config", "mapping")
+            and key != "model_use"
+        ):
+            return guide["metadata"][label]
         if "const" in schema and kind not in (
             "config",
             "mapping",

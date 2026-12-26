@@ -76,6 +76,8 @@ def field_role(key):
         "reusable_style",
         "style",
         "style_guide",
+        "theme",
+        "theme_config",
         "style_config",
         "style_profile",
         "style_settings",

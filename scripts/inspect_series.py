@@ -14,6 +14,7 @@ from contract import expected_result, spec
 from deliver import check_contract
 from masters import extract
 from originals import (
+    plain_run,
     art_map,
     coded,
     flow,
@@ -280,8 +281,9 @@ def inspect_icon(ix, e, shell, stage, key, entry, guide, info, where):
     if not dims and tag(e) == "g":
         dims = guide.get("glyph_box")
     x, y, w, h = box4(dims) if dims else bounds(e, ix)
-    if guide.get("master_px"):
-        n = guide["master_px"] / target_scale(ix, e)
+    desired = guide.get("master_px") or guide.get("stage_sizes", {}).get(stage)
+    if desired:
+        n = desired / target_scale(ix, e)
         check(0 < n <= min(w, h) + 1e-5, f"{where} oversized")
         x += (w - n) / 2
         y += (h - n) / 2
@@ -478,7 +480,10 @@ def check_graph(source, svg, ident, p, guide):
                 for k, v in style_for(
                     start, outer, roles[outer], p["roles"], overrides
                 ).items()
-                if k in ("font-family", "fill", "font-weight")
+                if (
+                    k in ("font-family", "fill", "font-weight")
+                    or (k == "font-size" and plain_run(start, a))
+                )
                 and prop(a, k) is not None
                 and (k != "fill" or not coded(start, a) or a in overrides)
             }
@@ -589,6 +594,10 @@ def verify(root, out, guide=None, engine="auto", art=None):
     root, out = Path(root).resolve(), Path(out).resolve()
     guide = guide or {}
     c = spec(root, guide)
+    from rules import prepare, model_records
+    from finish import resolve_notes, finish_files, check_ledger
+
+    guide = prepare(root, c["case"], c["rows"], guide)
     check(not any(f.is_symlink() for f in out.rglob("*")), "no links in delivery")
     hashes = {
         f.relative_to(out).as_posix(): digest(f.read_bytes())
@@ -600,14 +609,26 @@ def verify(root, out, guide=None, engine="auto", art=None):
     )
     result = read_json(under(out, "result.json"))
     status = check_contract(c["case"], result, set(hashes))
+    resolve_notes(status, c, guide)
     check(
         not status["manual_review"], f"contract needs review: {status['manual_review']}"
     )
     compare(result, expected_result(c, guide), "result")
     p = read_json(under(out, c["config"]))
     check(p["schema"] in READABLE, "invalid style profile")
+    check(
+        p.get("evidence")
+        == {
+            "files": guide["_inputs"],
+            "style_fields": guide["_styles"],
+            "reviewed": guide.get("reviewed_style", {}),
+        },
+        "source files or authorized style decisions changed",
+    )
     style = read_json(resource(root, c["case"], guide, "style"))
-    terms = term_rows(resource(root, c["case"], guide, "terms"))
+    terms = term_rows(
+        resource(root, c["case"], guide, "terms"), guide.get("term_columns")
+    )
     if p["schema"] == PROFILE:
         check(
             p.get("geometry_equivalence") == geometry_policy(style, c["case"]),
@@ -635,9 +656,32 @@ def verify(root, out, guide=None, engine="auto", art=None):
         },
         "incorrect inventory",
     )
+    refs = model_records(c["case"], guide, art)
     check(
-        guide.get("generated") or not c["case"].get("requires_image_generation", False),
-        "required generation missing",
+        p.get("reference_events") == refs and p.get("model_policy") == guide["_model"],
+        "incorrect model policy or references",
+    )
+    check(
+        p.get("source_choices") == guide.get("master_panels", {})
+        and p.get("locked_panels") == guide["locked_panels"],
+        "authorization mismatch",
+    )
+    expected = {}
+    finish_files(c, guide, art, p, expected)
+    for key, blob in expected.items():
+        if key != "result.json":
+            check(under(out, key).read_bytes() == blob, "attachment changed: " + key)
+    check_ledger(p, out)
+    from evidence import review
+
+    evaluated = review(
+        root,
+        c["rows"],
+        guide,
+        resource(root, c["case"], guide, "style"),
+        resource(root, c["case"], guide, "terms"),
+        out,
+        engine,
     )
     for obj in (atlas, p, result):
         if "model_use" in obj:
@@ -731,6 +775,7 @@ def verify(root, out, guide=None, engine="auto", art=None):
         check(any(u["stage"] == k for u in usage), f"no adopted model asset for {k}")
     return {
         "state": "checked",
+        "source_checks": evaluated,
         "contract": status,
         "figures": reports,
         "hashes": hashes,
@@ -751,6 +796,8 @@ def profile_fingerprint(profile):
 
 
 def enforce_counts(source, uses, case, native=()):
+    from originals import asset_fields
+
     pairs, _paths = art_map(source)
 
     def confirm(expected, items, where, frames=native):
@@ -817,6 +864,7 @@ def enforce_counts(source, uses, case, native=()):
     # Check a catalogue total against all placements of the asset. A count on a
     # binding is narrower: another stage using the same file cannot satisfy it.
     def quantity(entry, asset, stage=None):
+        entry = asset_fields(entry)
         if not isinstance(entry, dict) or "count" not in entry:
             return
         panel = entry.get("figure_id", entry.get("figure", entry.get("panel")))
@@ -845,6 +893,7 @@ def enforce_counts(source, uses, case, native=()):
                 quantity(entry, key)
         elif isinstance(assets, list):
             for entry in assets:
+                entry = asset_fields(entry)
                 if isinstance(entry, dict) and "count" in entry:
                     stage = entry.get("stage", entry.get("label"))
                     asset = pairs.get(stage)
@@ -877,6 +926,7 @@ def enforce_counts(source, uses, case, native=()):
                 quantity(entry, pairs[stage], stage)
     elif isinstance(entries, list):
         for entry in entries:
+            entry = asset_fields(entry)
             if isinstance(entry, dict) and "count" in entry:
                 stage, asset = next(iter(art_map([entry])[0].items()))
                 quantity(entry, asset, stage)
