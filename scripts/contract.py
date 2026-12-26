@@ -3,136 +3,68 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from pathlib import Path
 
-from deliver import FILES, JSON_KEYS, NESTED, SCHEMAS, relative
+from deliver import field_role, inline_refs, relative, requirements
 from originals import art_map, input_file
 from svgkit import check, read_json, under
 
 
-def field_role(key):
-    k = re.sub(r"(?<=[a-z])([A-Z])", r"_\1", key).lower().strip()
-    k = re.sub(r"(_paths?|_files?|_urls?|_name)$", "", k)
-    if k in ("case_id", "caseid"):
-        return "case_id"
-    if k in ("id", "figure_id", "panel_id", "key", "稿号", "图号", "figure"):
-        return "id"
-    if k in (
-        "config",
-        "profile",
-        "configuration",
-        "reusable_style",
-        "style",
-        "style_guide",
-        "style_config",
-        "style_profile",
-        "style_settings",
-        "series_config",
-        "reuse_config",
-        "样式",
-        "配置",
-        "样式配置",
-    ):
-        return "config"
-    if k in (
-        "atlas",
-        "asset_map",
-        "assets_map",
-        "mapping",
-        "map",
-        "asset_mapping",
-        "stage_map",
-        "stage_to_asset",
-        "asset_to_stage",
-        "素材",
-        "映射",
-        "素材映射",
-    ):
-        return "mapping"
-    if k in (
-        "svg",
-        "svgs",
-        "vector",
-        "vectors",
-        "editable_svg",
-        "output_svg",
-        "svg_output",
-        "矢量图",
-        "图稿",
-    ):
-        return "svg"
-    if k in (
-        "png",
-        "pngs",
-        "preview",
-        "previews",
-        "preview_png",
-        "png_preview",
-        "output_png",
-        "预览",
-        "预览图",
-    ):
-        return "png"
-    if k in (
-        "figures",
-        "panels",
-        "diagrams",
-        "图组",
-        "images",
-        "series",
-        "outputs",
-        "artifacts",
-        "files",
-    ):
-        return "figures"
+def output_shape(fields, schema):
+    """Combine declared paths with required schema leaves, preserving types and enums."""
+    root = inline_refs(deepcopy(schema or {}))
+    for path in fields:
+        node = root
+        if path.startswith("/"):
+            parts = [
+                p.replace("~1", "/").replace("~0", "~") for p in path[1:].split("/")
+            ]
+        else:
+            parts = re.sub(r"\[(?:\*|\d*)\]", ".*", path.removeprefix("$.")).split(".")
+        for key in parts:
+            check(key and isinstance(node, dict), f"unresolved result path {path}")
+            if key == "*" or key.isdigit():
+                check(
+                    node.get("type", "array") == "array", f"expected an array in {path}"
+                )
+                node["type"] = "array"
+                node = node.setdefault("items", {})
+            else:
+                props = node.setdefault("properties", {})
+                if "required" in node and key not in node["required"]:
+                    node["required"].append(key)
+                node = props.setdefault(key, {})
+    return root
 
 
-def spec(root, guide):
+def required_roles(node, guide, path=""):
+    if not isinstance(node, dict):
+        return set()
+    props = node.get("properties", {})
+    roles = set()
+    for key in node.get("required", list(props)):
+        label = (path + "." + key).strip(".")
+        roles.add(guide.get("fields", {}).get(label, field_role(key)))
+        roles.update(required_roles(props.get(key), guide, label))
+    if "items" in node:
+        roles.update(required_roles(node["items"], guide, path + "[]"))
+    return roles
+
+
+def source_rows(root, guide):
     root = Path(root).resolve()
     case = read_json(under(root, "case.json"))
-    contract = case.get("output_contract", {})
-    check(isinstance(contract, dict) and "case_id" in case, "read case_id and output_contract")
-    files = []
-    fields = []
-    schemas = []
-
-    def visit(obj):
-        for key, val in obj.items():
-            if key in FILES:
-                for f in [val] if isinstance(val, str) else val:
-                    if isinstance(f, dict):
-                        if not f.get("required", True):
-                            continue
-                        f = next(
-                            (f[n] for n in ("path", "filename", "file", "name") if n in f), None
-                        )
-                    check(f and isinstance(f, str), "ambiguous list of required files")
-                    name = relative(f)
-                    if name != "result.json" and name not in files:
-                        files.append(name)
-            elif key in JSON_KEYS or key == "required":
-                for f in [val] if isinstance(val, str) else val:
-                    if isinstance(f, dict):
-                        f = f.get("field", f.get("key", f.get("name")))
-                    if f:
-                        fields.append(f)
-            elif key in NESTED:
-                if isinstance(val, dict):
-                    visit(val)
-                elif isinstance(val, list):
-                    fields.extend(val)
-            elif key in SCHEMAS and isinstance(val, dict):
-                schemas.append(val)
-
-    visit(contract)
-    if "properties" in contract:
-        schemas.append(contract)
 
     def locate(raw):
         name = raw.removeprefix("/input/").removeprefix("./")
         if under(root, name).is_file():
             return name
-        f = input_file(root, Path(name).name, True)
+        check(
+            "/" not in raw and not any(c in raw for c in "*?[]"),
+            f"missing declared input {raw}",
+        )
+        f = input_file(root, name, True)
         return f.relative_to(root).as_posix()
 
     source = case.get("figures", case.get("panels", case.get("drawings", [])))
@@ -145,11 +77,15 @@ def spec(root, guide):
             f
             for f in root.rglob("*.svg")
             if re.match(
-                r"(?:series|fig(?:ure)?|panel|diagram|draft|slide)[_-]?\w+", f.stem, re.IGNORECASE
+                r"(?:series|fig(?:ure)?|panel|diagram|draft|slide)[_-]?\w+",
+                f.stem,
+                re.IGNORECASE,
             )
         )
         if not paths:
-            m = input_file(root, "assets_map.json")
+            from sources import resource
+
+            m = resource(root, case, guide, "assets")
             a, b = art_map(read_json(m)) if m else ({}, {})
             paths = sorted(
                 f
@@ -161,7 +97,8 @@ def spec(root, guide):
         source = [f.relative_to(root).as_posix() for f in paths]
     if isinstance(source, dict):
         source = [
-            {"id": k, **(x if isinstance(x, dict) else {"src": x})} for k, x in source.items()
+            {"id": k, **(x if isinstance(x, dict) else {"src": x})}
+            for k, x in source.items()
         ]
     check(isinstance(source, list) and source, "give sources explicitly in the adapter")
     rows = []
@@ -192,21 +129,53 @@ def spec(root, guide):
             item.get(
                 "figure_id",
                 re.sub(
-                    r"^(?:series|figure|panel|fig)[_-]", "", Path(src).stem, flags=re.IGNORECASE
+                    r"^(?:series|figure|panel|fig)[_-]",
+                    "",
+                    Path(src).stem,
+                    flags=re.IGNORECASE,
                 ),
             ),
         )
-        check(isinstance(ident, (str, int)) and str(ident).strip(), "invalid figure id")
+        check(type(ident) in (str, int) and str(ident).strip(), "invalid figure id")
         rows.append({"id": ident, "src": src})
     check(len({str(r["id"]) for r in rows}) == len(rows), "ambiguous figure id")
+    return case, rows
+
+
+def spec(root, guide):
+    case, rows = source_rows(root, guide)
+    return destinations(case, rows, guide)
+
+
+def working_set(root, guide):
+    """Intermediate locations only. No result.json and no claim about the case contract."""
+    case, rows = source_rows(root, guide)
+    for i, row in enumerate(rows, 1):
+        row.update(svg=f"art/page-{i}.svg", png=f"art/page-{i}.png")
+    return dict(rows=rows, case=case, config="profile.json", mapping="atlas.json")
+
+
+def destinations(case, rows, guide):
+    contract = case.get("output_contract", {})
+    check(
+        isinstance(contract, dict) and "case_id" in case,
+        "read case_id and output_contract",
+    )
+    files, fields, schemas, _ = requirements(contract)
+    files.remove("result.json")
+    schema = output_shape(fields, schemas[0][1] if schemas else None)
+    roles = required_roles(schema, guide)
+
     paths = guide.get("paths", {})
+    preview_paths = any(paths.get(str(row["id"]), {}).get("png") for row in rows)
     for ext in ("svg", "png"):
         names = [f for f in files if f.lower().endswith("." + ext)]
         if (
             not names
             and ext == "png"
-            and files
-            and not any("png" in f.lower() or "preview" in f.lower() for f in fields)
+            and (files or "svg" in roles or guide.get("png") is False)
+            and not preview_paths
+            and "png" not in roles
             and not guide.get("png")
         ):
             continue
@@ -220,39 +189,54 @@ def spec(root, guide):
                     for n in names
                     if any(
                         re.search(
-                            r"(?:^|[_-])" + re.escape(k) + r"(?:$|[_-])", Path(n).stem.lower()
+                            r"(?:^|[_-])" + re.escape(k) + r"(?:$|[_-])",
+                            Path(n).stem.lower(),
                         )
                         for k in stems
                     )
                 ]
                 if len(found) == 1:
                     selected = found[0]
-                elif len(names) == len(rows):
+                elif not found and len(names) == len(rows):
                     selected = names[i]
                 else:
                     raise ValueError(f"declare paths for {row['id']} and {ext}")
-            row[ext] = selected or f"figures/{row['id']}.{ext}"
-    jsons = [f for f in files if f.endswith(".json")]
+            row[ext] = relative(selected) if selected else f"figures/{row['id']}.{ext}"
+            check(row[ext].lower().endswith("." + ext), f"wrong extension: {row[ext]}")
+    jsons = [f for f in files if f.lower().endswith(".json")]
     maps = [
         p
         for p in jsons
         if re.search(
-            r"asset|mapping|bindings|素材|映射|(^|[_-])map([_.-]|$)", Path(p).name, re.IGNORECASE
+            r"asset|mapping|bindings|素材|映射|(^|[_-])map([_.-]|$)",
+            Path(p).name,
+            re.IGNORECASE,
         )
     ]
     configs = [p for p in jsons if p not in maps]
-    config = paths.get("config", configs[0] if len(configs) == 1 else "style_config.json")
+    config = paths.get(
+        "config", configs[0] if len(configs) == 1 else "style_config.json"
+    )
     mapping = paths.get("mapping", maps[0] if len(maps) == 1 else None)
-    if not mapping and (
-        not jsons or any(field_role(f.split(".")[-1]) == "mapping" for f in fields)
-    ):
+    if not mapping and (not jsons or "mapping" in roles):
         mapping = "asset_mapping.json"
+    config = relative(config)
+    mapping = relative(mapping) if mapping else None
+    for name in (config, mapping):
+        check(
+            not name or name.lower().endswith(".json"),
+            "profile and mapping must be JSON",
+        )
     deliveries = (
         [r[k] for r in rows for k in ("svg", "png") if k in r]
         + [config]
         + ([mapping] if mapping else [])
     )
-    check(len({p.casefold() for p in deliveries}) == len(deliveries), "output path collision")
+    check(
+        len({p.casefold() for p in deliveries + ["result.json"]})
+        == len(deliveries) + 1,
+        "output path collision",
+    )
     check(
         set(files) <= set(deliveries),
         f"extra required files need case-specific support: {sorted(set(files) - set(deliveries))}",
@@ -263,7 +247,7 @@ def spec(root, guide):
         "mapping": mapping,
         "case": case,
         "fields": fields,
-        "schema": schemas[0] if schemas else None,
+        "schema": schema,
         "files": deliveries,
     }
 
@@ -273,60 +257,71 @@ def expected_result(contract, guide):
     rows = contract["rows"]
 
     def basic(row):
-        return {"figure_id": row["id"], **{k: row[k] for k in ("svg", "png") if row.get(k)}}
+        return {
+            "figure_id": row["id"],
+            **{k: row[k] for k in ("svg", "png") if row.get(k)},
+        }
 
     def construct(key, schema, row=None, path=""):
+        check(isinstance(schema, dict), f"unsupported schema at {path}.{key}")
         label = (path + "." + key).strip(".")
         kind = guide.get("fields", {}).get(label, field_role(key))
         if kind == "case_id":
             return contract["case"]["case_id"]
         if key in {"status", "state"} and "enum" in schema:
             success = next(
-                (s for s in schema["enum"] if s in {"success", "ok", "complete", "completed"}),
+                (
+                    s
+                    for s in schema["enum"]
+                    if s in {"success", "ok", "complete", "completed"}
+                ),
                 None,
             )
             check(success, "no declared success value")
             return success
-        if "const" in schema:
+        if "const" in schema and kind not in (
+            "config",
+            "mapping",
+            "svg",
+            "png",
+            "id",
+            "figures",
+        ):
             return schema["const"]
-        if "properties" in schema:
-            props = schema["properties"]
+        if "properties" in schema or "required" in schema:
+            props = schema.get("properties", {})
             required = schema.get("required", list(props))
             return {k: construct(k, props.get(k, {}), row, label) for k in required}
         if schema.get("type") == "array" or "items" in schema:
             item = schema.get("items", {})
-            if "properties" in item:
+            if "properties" in item or "required" in item:
                 return [construct("", item, r, label + "[]") for r in rows]
-            if kind in ("svg", "png"):
-                return [r[kind] for r in rows]
+            if kind in ("svg", "png", "id"):
+                return [r[kind] for r in ([row] if row else rows)]
+            if kind == "figures" and item.get("type") == "string":
+                return [r["svg"] for r in rows]
         if kind == "figures":
             return list(map(basic, rows))
         if kind in ("config", "mapping") and contract.get(kind):
             return contract[kind]
         if row and kind in ("id", "svg", "png") and kind in row:
             return row[kind]
-        if kind in ("svg", "png"):
-            return [r[kind] for r in rows]
+        if kind in ("svg", "png", "id"):
+            values = [r[kind] for r in rows]
+            if schema.get("type") in ("string", "integer"):
+                check(
+                    len(values) == 1,
+                    f"{label} requires a single value, specify the figure",
+                )
+                return values[0]
+            return values
         raise ValueError(
             f"unresolved result field {label}. Use fields adapter or complete the result manually."
         )
 
-    schema = contract["schema"] or {}
-    if schema.get("properties"):
+    schema = contract["schema"] or output_shape(contract["fields"], None)
+    if schema.get("properties") or schema.get("required"):
         result = construct("", schema)
-    elif contract["fields"]:
-        s = {"properties": {}}
-        for field in contract["fields"]:
-            target = s
-            for key in field.removeprefix("$.").split("."):
-                sub = target.setdefault("properties", {}).setdefault(
-                    key.removesuffix("[]").removesuffix("[*]"), {}
-                )
-                if key.endswith(("[]", "[*]")):
-                    sub["type"] = "array"
-                    sub = sub.setdefault("items", {})
-                target = sub
-        result = construct("", s)
     else:
         result = {
             "case_id": contract["case"]["case_id"],

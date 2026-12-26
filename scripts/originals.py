@@ -53,19 +53,19 @@ ROLE = {
 }
 STYLE_KEYS = {
     "label.font-family": "typography.font_family typography.family fonts.family font.family type.family font_family fontFamily font",
-    "label.font-size": "typography.font_size typography.size typography.label_size type.label_px font.size font_size fontSize label_size label_font_size font_size_px label",
+    "label.font-size": "typography.font_size typography.font_size_px typography.size typography.label_size type.label_px font.size font_size fontSize label_size label_font_size font_size_px label",
     "label.font-weight": "typography.weight font.weight font_weight fontWeight",
-    "label.fill": "colors.ink colors.text palette.text palette.ink palette.label text_color font_color label_color ink text",
+    "label.fill": "colors.ink colors.text colors.text_color palette.text palette.ink palette.label text_color font_color label_color ink text",
     "heading.font-size": "type.heading_px typography.title_size title_font_size heading_size title_size",
     "note.font-size": "type.note_px typography.note_size note_size",
     "note.fill": "colors.muted palette.muted note_color",
     "kicker.fill": "colors.teal accent",
     "frame.fill": "colors.pale colors.node_fill colors.node palette.node_fill palette.fill palette.node palette.surface node_fill nodeFill box_fill fill surface",
-    "frame.stroke": "colors.line colors.node_stroke palette.node_stroke palette.stroke palette.outline node_stroke nodeStroke border_color box_stroke outline",
-    "frame.stroke-width": "node_stroke_width border_width stroke_width strokeWidth line_width",
-    "frame.rx": "radius corner_radius border_radius node_radius node_rx",
-    "route.stroke": "colors.teal colors.arrow colors.edge palette.arrow palette.edge palette.line arrow_color connector_color edge_color line_color arrow_stroke line",
-    "route.stroke-width": "arrow_width edge_width stroke_width strokeWidth line_width stroke",
+    "frame.stroke": "colors.line colors.node_stroke palette.node_stroke palette.stroke palette.outline palette.border colors.border stroke_color node_stroke nodeStroke border_color box_stroke outline",
+    "frame.stroke-width": "node_stroke_width border_width stroke_width_px stroke_width strokeWidth line_width",
+    "frame.rx": "radius corner_radius corner_radius_px border_radius node_radius node_rx",
+    "route.stroke": "colors.teal colors.arrow colors.edge palette.arrow palette.connector palette.edge palette.line arrow_color connector_color edge_color line_color arrow_stroke line",
+    "route.stroke-width": "arrow_width edge_width stroke_width_px stroke_width strokeWidth line_width",
     "paper.fill": "colors.paper colors.background palette.background background background_color paper",
 }
 PROPS = {
@@ -95,13 +95,34 @@ def dotted(obj, path):
     return obj
 
 
+def style_leaf(raw, path):
+    """Case and separators are presentation differences. Do not conflate different units."""
+
+    def norm(k):
+        return re.sub(r"[-_ ]", "", k.casefold())
+
+    obj = raw
+    for part in path.split("."):
+        if not isinstance(obj, dict):
+            return None
+        matches = [v for k, v in obj.items() if norm(k) == norm(part)]
+        if not matches:
+            return None
+        check(
+            all(v == matches[0] for v in matches),
+            "conflicting style spellings for " + path,
+        )
+        obj = matches[0]
+    return obj
+
+
 def read_style(raw, aliases=None):
     """Only scalar source leaves can set paint. Unknown keys remain in the profile for review."""
     roles = {}
     for field, candidates in STYLE_KEYS.items():
         r, k = field.split(".")
         for path in candidates.split():
-            v = dotted(raw, path)
+            v = style_leaf(raw, path)
             if isinstance(v, (str, int, float)) and not isinstance(v, bool):
                 if k == "font-size" and not re.fullmatch(r"[\d.]+(?:px|pt)?", str(v)):
                     continue
@@ -132,12 +153,21 @@ def read_style(raw, aliases=None):
                 key = re.sub(r"([a-z])([A-Z])", r"\1-\2", k).lower().replace("_", "-")
                 key = {
                     "color": "stroke" if name == "route" else "fill",
+                    "font-size-px": "font-size",
+                    "text-color": "fill",
+                    "border-color": "stroke",
+                    "stroke-width-px": "stroke-width",
+                    "corner-radius": "rx",
                     "radius": "rx",
                     "family": "font-family",
                     "size": "font-size",
                     "weight": "font-weight",
                 }.get(key, key)
-                if key in PROPS and isinstance(v, (str, int, float)):
+                if (
+                    key in PROPS
+                    and isinstance(v, (str, int, float))
+                    and not isinstance(v, bool)
+                ):
                     roles.setdefault(name, {})[key] = v
     for key, path in (aliases or {}).items():
         role, propname = key.split(".")
@@ -214,11 +244,13 @@ def art_map(raw):
                 if isinstance(v, str):
                     files[k] = v
                 elif isinstance(v, dict):
-                    add(None, dict(v, asset_id=k))
+                    add(v.get("stage", v.get("stage_id")), dict(v, asset_id=k))
         elif isinstance(assets, list):
             for item in assets:
                 if isinstance(item, dict):
-                    add(item.get("stage", item.get("label")), item)
+                    add(
+                        item.get("stage", item.get("stage_id", item.get("label"))), item
+                    )
         m = next(
             (
                 raw[k]
@@ -248,11 +280,15 @@ def art_map(raw):
                     "description",
                     "metadata",
                     "counts",
+                    "counts_by_figure",
+                    "stage_counts",
+                    "required_counts",
+                    "asset_counts",
                     "labels",
                     "schema",
                 }
             }
-            if not m and isinstance(assets, dict):
+            if not m and not pairs and isinstance(assets, dict):
                 m = assets
     else:
         m = raw
@@ -1237,7 +1273,6 @@ def label_backing(ix, e, attrs):
     ):
         return
     from PIL import ImageColor
-
     from sight import luminance
 
     roles = layout(ix, {})

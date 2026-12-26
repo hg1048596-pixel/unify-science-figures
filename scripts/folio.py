@@ -12,7 +12,7 @@ from pathlib import Path
 
 from appearance import local_patch, prop, target_scale
 from branches import apply_shared
-from contract import expected_result, spec
+from contract import expected_result, spec, working_set
 from deliver import deliver
 from labels import standardize
 from masters import extract
@@ -22,7 +22,6 @@ from originals import (
     coded,
     flow,
     identify,
-    input_file,
     layout,
     native_map,
     read_style,
@@ -35,6 +34,7 @@ from originals import (
 from preview import render, render_size
 from provenance import classify, drawing
 from relations import PROFILE, READABLE, check_extension, graph, locate, palette
+from sources import resource, role_options, source_tree
 from svgkit import (
     Index,
     bounds,
@@ -101,15 +101,12 @@ def recover(obj):
 
 
 def profile_for(root, c, guide, art=None):
-    st = input_file(root, "style.json")
-    if not st and guide.get("style_file"):
-        st = under(root, guide["style_file"])
-    check(st, "resolve the style reference first")
+    st = resource(root, c["case"], guide, "style")
     style = read_json(st)
     roles = read_style(style, guide.get("style_keys"))
     check(roles, "no paint identified. Map source keys with style_keys")
-    terms = term_rows(input_file(root, "terms.csv"))
-    mapping = input_file(root, "assets_map.json")
+    terms = term_rows(resource(root, c["case"], guide, "terms"))
+    mapping = resource(root, c["case"], guide, "assets")
     original_map = read_json(mapping) if mapping else {}
     bindings, files = art_map(original_map)
     masters = {}
@@ -150,15 +147,22 @@ def profile_for(root, c, guide, art=None):
         masters[key] = asset_record(
             blob, ev["file"], "generated", receipt=ev["event_id"]
         )
+    chosen = guide.get("master_panels", {})
+    check(
+        not set(chosen).intersection(bindings),
+        "a panel cannot override supplied or generated assets",
+    )
     native = {}
     occurrences = []
     graphs = []
     for row in c["rows"]:
-        ix = tree(under(root, row["src"]))
+        ix = source_tree(under(root, row["src"]), row["id"], guide, style, terms)
         roles_in = layout(ix, guide)
         hits = identify(ix, roles_in, terms, str(row["id"]), guide, bindings)
         for e, stage, label, info in hits:
-            if stage in bindings:
+            if stage in bindings or (
+                stage in chosen and str(chosen[stage]) != str(row["id"])
+            ):
                 continue
             check(
                 roles_in[e] == "icon" or info.get("approved_master"),
@@ -204,24 +208,8 @@ def profile_for(root, c, guide, art=None):
         graphs.append(
             graph(ix, roles_in, row["id"], occurrences[start:], hits, terms, guide)
         )
-    opts = {
-        k: v
-        for k, v in guide.items()
-        if k
-        in {
-            "selectors",
-            "labels",
-            "glyph_box",
-            "icon_boxes",
-            "term_mode",
-            "preview",
-            "size_space",
-            "span_targets",
-            "join_plain_spans",
-            "master_px",
-            "style_keys",
-        }
-    }
+    check(set(chosen) <= set(bindings), "missing requested reference panel or icon")
+    opts = role_options(style, guide)
     return {
         "schema": FORMAT,
         "style": style,
@@ -251,7 +239,7 @@ def frame_for(ix, e, info, guide):
 
 
 def redraw(file, ident, profile, guide, engine, png=True):
-    ix = tree(file)
+    ix = source_tree(file, ident, guide, profile["style"], profile["terms"])
     roles = layout(ix, guide)
     bindings = profile["stage_to_asset"]
     terms = profile["terms"]
@@ -369,7 +357,21 @@ def redraw(file, ident, profile, guide, engine, png=True):
     )
 
 
-def generate(root, c, guide, art, engine):
+def page_index(rows, files):
+    return [
+        {
+            "id": r["id"],
+            "files": {
+                ext: {"path": r[ext], "sha256": digest(files[r[ext]])}
+                for ext in ("svg", "png")
+                if ext in r
+            },
+        }
+        for r in rows
+    ]
+
+
+def generate(root, c, guide, art, engine, *, draft=False):
     p = profile_for(root, c, guide, art)
     files = {}
     rows = []
@@ -389,7 +391,9 @@ def generate(root, c, guide, art, engine):
     )
     p["master_display"] = {}
     for row, info in zip(c["rows"], rows):
-        ix = tree(under(root, row["src"]))
+        ix = source_tree(
+            under(root, row["src"]), row["id"], guide, p["style"], p["terms"]
+        )
         for u in info["uses"]:
             (el,) = ix.select(u["target"], 1)
             w, h = u["box"][2:]
@@ -437,9 +441,11 @@ def generate(root, c, guide, art, engine):
     ]
     from inspect_series import profile_fingerprint
 
+    p["pages"] = page_index(c["rows"], files)
     p["content_sha256"] = profile_fingerprint(p)
     files[c["config"]] = json_bytes(p)
-    files["result.json"] = json_bytes(expected_result(c, guide))
+    if not draft:
+        files["result.json"] = json_bytes(expected_result(c, guide))
     return files
 
 
@@ -458,7 +464,8 @@ def extend(args):
     if args.adapt:
         change = read_json(args.adapt)
         check(
-            set(change) <= {"instances", "selectors", "labels", "icon_boxes"},
+            set(change)
+            <= {"instances", "selectors", "labels", "icon_boxes", "empty_slots"},
             "extend only accepts source locators",
         )
         guide.update(change)
@@ -472,7 +479,7 @@ def extend(args):
             + " "
             + receipt["scope"],
         )
-    ix = tree(Path(args.source))
+    ix = source_tree(Path(args.source), args.id, guide, p["style"], p["terms"])
     roles = layout(ix, guide)
     fresh = []
     shapes = native_map(ix, roles, p["terms"], args.id, guide, fresh)
@@ -490,7 +497,7 @@ def extend(args):
 
     report = check_graph(Path(args.source), svg, args.id, p, guide)
     check(report["uses"] or shapes, "no recognized stages in the new panel")
-    check_label_bindings(p, fresh, report["uses"])
+    check_label_bindings(p, fresh, report["uses"], report.get("graph"))
     if p["schema"] == PROFILE:
         check(info["graph"] == report["graph"], "extension graph changed")
     check(
@@ -544,7 +551,9 @@ def extend(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["inspect", "run", "verify", "extend"])
+    parser.add_argument(
+        "action", choices=["inspect", "run", "verify", "extend", "draft"]
+    )
     parser.add_argument("--input", type=Path, default=Path("/input"))
     parser.add_argument("--output", type=Path, default=Path("/app/output"))
     parser.add_argument("--work", type=Path, default=Path("/app/work"))
@@ -564,12 +573,15 @@ def main():
         return extend(a)
     check(not a.require_distinct, "--require-distinct is only for extend")
     guide = read_json(a.adapt) if a.adapt else {}
-    c = spec(a.input, guide)
     a.work.mkdir(parents=True, exist_ok=True)
     if a.action == "inspect":
         from series import scan
+        from sources import describe
 
         write_json(a.work / "inventory.json", scan(a.input))
+        case = read_json(under(a.input, "case.json"))
+        write_json(a.work / "style_review.json", describe(a.input, case, guide))
+        c = spec(a.input, guide)
         print(
             json.dumps(
                 {k: v for k, v in c.items() if k not in {"case", "schema"}},
@@ -579,6 +591,45 @@ def main():
         return
     from inspect_series import verify
 
+    if a.action == "draft":
+        from inspect_series import (
+            check_graph,
+            enforce_counts,
+            validate_portable,
+            verify_pixels,
+        )
+
+        c = working_set(a.input, guide)
+        files = generate(a.input, c, guide, a.art, a.engine, draft=True)
+        p = json.loads(files[c["config"]])
+        validate_portable(p)
+        enforce_counts(
+            p["source_map"], p["atlas"]["uses"], c["case"], p["native_instances"]
+        )
+        for r in c["rows"]:
+            check_graph(under(a.input, r["src"]), files[r["svg"]], r["id"], p, guide)
+            verify_pixels(
+                files[r["svg"]],
+                files[r["png"]],
+                a.engine,
+                guide=guide,
+                style=p["style"],
+            )
+        draft = a.work / "draft"
+        deliver(files, draft, draft=True)
+        print(
+            json.dumps(
+                {
+                    "state": "draft",
+                    "directory": str(draft),
+                    "rows": c["rows"],
+                    "remaining": "Verify the actual contract, model requirements, formats, internal paths and result.json before delivery.",
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    c = spec(a.input, guide)
     if a.action == "run":
         files = generate(a.input, c, guide, a.art, a.engine)
         with tempfile.TemporaryDirectory(dir=a.work) as temp:

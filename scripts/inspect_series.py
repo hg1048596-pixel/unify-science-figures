@@ -18,7 +18,6 @@ from originals import (
     coded,
     flow,
     identify,
-    input_file,
     layout,
     native_map,
     read_style,
@@ -33,6 +32,7 @@ from provenance import drawing
 from provenance import validate as validate_history
 from relations import PROFILE, READABLE, graph, locate, validate_graphs
 from sight import verify_pixels
+from sources import resource, role_options, source_tree
 from svgkit import (
     XLINK,
     bounds,
@@ -99,7 +99,7 @@ def mark(e):
 
 
 def certify_art(root, profile, guide, rows, art):
-    provided = input_file(root, "assets_map.json")
+    provided = resource(root, read_json(under(root, "case.json")), guide, "assets")
     check(
         profile.get("source_map") == (read_json(provided) if provided else {}),
         "profile contradicts original asset map",
@@ -136,7 +136,13 @@ def certify_art(root, profile, guide, rows, art):
                 "unidentified source panel",
             )
             src = under(root, basis["src"])
-            ix = tree(src)
+            ix = source_tree(
+                src,
+                next(r["id"] for r in rows if r["src"] == basis["src"]),
+                guide,
+                profile["style"],
+                profile["terms"],
+            )
             ids = layout(ix, guide)
             (source,) = ix.select(basis["selector"], 1)
             rid = next(str(r["id"]) for r in rows if r["src"] == basis["src"])
@@ -150,6 +156,10 @@ def certify_art(root, profile, guide, rows, art):
             check(
                 len(stages) == 1 and profile["stage_to_asset"][stages[0]] == name,
                 f"wrong basis for {name}",
+            )
+            check(
+                str(guide.get("master_panels", {}).get(stages[0], rid)) == rid,
+                f"unapproved panel for {name}",
             )
             obj = tree(
                 extract(
@@ -371,7 +381,7 @@ def inspect_icon(ix, e, shell, stage, key, entry, guide, info, where):
 
 
 def check_graph(source, svg, ident, p, guide):
-    start = tree(source)
+    start = source_tree(source, ident, guide, p["style"], p["terms"])
     end = tree(svg)
     roles = layout(start, guide)
     v4 = p.get("schema") == PROFILE
@@ -596,10 +606,8 @@ def verify(root, out, guide=None, engine="auto", art=None):
     compare(result, expected_result(c, guide), "result")
     p = read_json(under(out, c["config"]))
     check(p["schema"] in READABLE, "invalid style profile")
-    style = read_json(
-        input_file(root, "style.json") or under(root, guide["style_file"])
-    )
-    terms = term_rows(input_file(root, "terms.csv"))
+    style = read_json(resource(root, c["case"], guide, "style"))
+    terms = term_rows(resource(root, c["case"], guide, "terms"))
     if p["schema"] == PROFILE:
         check(
             p.get("geometry_equivalence") == geometry_policy(style, c["case"]),
@@ -611,24 +619,7 @@ def verify(root, out, guide=None, engine="auto", art=None):
         "stored style differs from source",
     )
     check(p["terms"] == terms, "stored terms differ from original")
-    opts = {
-        k: v
-        for k, v in guide.items()
-        if k
-        in {
-            "selectors",
-            "labels",
-            "glyph_box",
-            "icon_boxes",
-            "term_mode",
-            "preview",
-            "size_space",
-            "span_targets",
-            "join_plain_spans",
-            "master_px",
-            "style_keys",
-        }
-    }
+    opts = role_options(style, guide)
     check(opts == p["options"], "unexpected reusable options")
     certify_art(root, p, guide, c["rows"], art)
     atlas = read_json(under(out, c["mapping"])) if c["mapping"] else p["atlas"]
@@ -657,7 +648,7 @@ def verify(root, out, guide=None, engine="auto", art=None):
     native = {}
     located = []
     for r in c["rows"]:
-        src = tree(under(root, r["src"]))
+        src = source_tree(under(root, r["src"]), r["id"], guide, style, terms)
         for stage, record in native_map(
             src, layout(src, guide), terms, r["id"], guide
         ).items():
@@ -706,6 +697,18 @@ def verify(root, out, guide=None, engine="auto", art=None):
         history == p.get("panel_history"),
         "comparison inventory differs from delivered or source pages",
     )
+    pages = [
+        {
+            "id": r["id"],
+            "files": {
+                ext: {"path": r[ext], "sha256": hashes[r[ext]]}
+                for ext in ("svg", "png")
+                if ext in r
+            },
+        }
+        for r in c["rows"]
+    ]
+    check(p.get("pages") == pages, "page index differs from delivered files")
     validate_portable(p)
     enforce_counts(p.get("source_map", {}), usage, c["case"], located)
     check(
@@ -810,16 +813,79 @@ def enforce_counts(source, uses, case, native=()):
             "stage_counts",
         ):
             confirm(source.get(key), uses, key)
-        if isinstance(source.get("assets"), dict):
-            for key, definition in source["assets"].items():
-                if isinstance(definition, dict) and "count" in definition:
-                    confirm({key: definition["count"]}, uses, "assets")
+
+    # Check a catalogue total against all placements of the asset. A count on a
+    # binding is narrower: another stage using the same file cannot satisfy it.
+    def quantity(entry, asset, stage=None):
+        if not isinstance(entry, dict) or "count" not in entry:
+            return
+        panel = entry.get("figure_id", entry.get("figure", entry.get("panel")))
+        expected = entry["count"]
+        got = sum(
+            u["asset"] == asset
+            and (panel is None or str(panel) == str(u["figure"]))
+            and (stage is None or stage in (u["stage"], u["stage"].split(" [", 1)[0]))
+            for u in uses
+        )
+        where = f"assets {asset}"
+        if stage is not None:
+            where += f" at {stage}"
+        if panel is not None:
+            where += f" in {panel}"
+        check(
+            type(expected) is int and expected >= 0 and got == expected,
+            f"{where} requires {expected}, observed {got}",
+        )
+
+    entries = source
+    if isinstance(source, dict):
+        assets = source.get("assets", {})
+        if isinstance(assets, dict):
+            for key, entry in assets.items():
+                quantity(entry, key)
+        elif isinstance(assets, list):
+            for entry in assets:
+                if isinstance(entry, dict) and "count" in entry:
+                    stage = entry.get("stage", entry.get("label"))
+                    asset = pairs.get(stage)
+                    if not asset:
+                        # Resolve a catalogue-only item with the same parser used
+                        # for placing this artwork, including filename-only IDs.
+                        asset = art_map({"mapping": {"_": entry}})[0]["_"]
+                    quantity(entry, asset, stage)
+        entries = next(
+            (
+                source[k]
+                for k in (
+                    "stage_to_asset",
+                    "stage_assets",
+                    "stage_to_icon",
+                    "asset_map",
+                    "mapping",
+                    "bindings",
+                    "assignments",
+                    "stages",
+                    "map",
+                )
+                if k in source
+            ),
+            source,
+        )
+    if isinstance(entries, dict):
+        for stage, entry in entries.items():
+            if stage in pairs:
+                quantity(entry, pairs[stage], stage)
+    elif isinstance(entries, list):
+        for entry in entries:
+            if isinstance(entry, dict) and "count" in entry:
+                stage, asset = next(iter(art_map([entry])[0].items()))
+                quantity(entry, asset, stage)
     for key in ("asset_counts", "stage_counts", "required_asset_counts"):
         confirm(case.get(key), uses, key)
 
 
-def check_label_bindings(profile, fresh, uses):
-    """Check that frames which always received linked artwork still have one per label."""
+def check_label_bindings(profile, fresh, uses, fresh_graph=None):
+    """Check each physical frame using stage identity, independent of label spelling."""
     base = profile["atlas"]["uses"]
     association = defaultdict(set)
     for u in base:
@@ -837,25 +903,91 @@ def check_label_bindings(profile, fresh, uses):
                 f"wrong stage for {u['label']}",
             )
 
-    def frame_counts(frames):
-        return Counter((f["figure"], f["stage"]) for f in frames if f["label_ref"])
+    def identity(row):
+        return row["stage"].split(" [", 1)[0]
 
-    def use_counts(rows):
-        return Counter((u["figure"], u["label"]) for u in rows if u["label"])
+    source = profile.get("source_map", {})
+    prescribed, _ = art_map(source)
+    per_page = source.get("counts_by_figure", {}) if isinstance(source, dict) else {}
+    known = {identity(u) for u in base} | set(prescribed)
+    # The instance graph provides the correspondence even if neither the
+    # printed label nor its translation matches the frame stage.
+    linked = defaultdict(set)
+    graphs = profile.get("graphs", [])
+    for g in graphs:
+        for n in g["nodes"]:
+            if n["role"] == "frame":
+                linked[n["stage"]].update(identity(a) for a in n["art"])
 
-    frame_base = frame_counts(profile["native_instances"])
-    used_base = use_counts(base)
-    covered = {name for (_, name), n in frame_base.items() if n and name in association}
-    for frames, used in [
-        (frame_base, used_base),
-        (frame_counts(fresh), use_counts(uses)),
-    ]:
-        for key, n in frames.items():
-            if key[1] in covered:
+    def binding(f):
+        name = f["stage"]
+        if name in known:
+            return name
+        matches = linked.get(name) or association.get(f.get("source_label"))
+        if matches and len(matches) == 1:
+            return next(iter(matches))
+        return profile.get("options", {}).get("labels", {}).get(name)
+
+    def verify(frames, rows, drawings):
+        def omitted(fig, stage):
+            # Permit an explicitly icon-free page, not an unmarked missing
+            # slot. Old totals cannot prescribe the layout of a replacement.
+            if frames is not profile["native_instances"]:
+                return False
+            counts = per_page.get(fig, {})
+            return counts.get(stage) == 0 or counts.get(prescribed.get(stage)) == 0
+
+        index = {}
+        for r in rows:
+            if r.get("target") is not None:
+                key = (str(r["figure"]), r["target"])
+                check(key not in index, f"{key}: duplicate artwork instance")
+                index[key] = identity(r)
+        # Older profiles lack the graph. Compare per-figure stage counts as
+        # a fallback, never mixing a frame key with a display label.
+        if not drawings:
+            got = Counter((str(r["figure"]), identity(r)) for r in rows)
+            required = Counter((str(f["figure"]), binding(f)) for f in frames)
+            for (fig, stage), n in required.items():
+                if stage in known:
+                    count = got[fig, stage]
+                    desired = 0 if omitted(fig, stage) else n
+                    check(
+                        count == desired,
+                        f"{fig}: {stage} linked masters, {count} for {desired}",
+                    )
+            return
+        nodes = {
+            (str(g["figure"]), n["target"]): n
+            for g in drawings
+            for n in g["nodes"]
+            if n["role"] == "frame"
+        }
+        assigned = set()
+        for f in frames:
+            fig, stage = str(f["figure"]), binding(f)
+            key = (fig, f["target"])
+            check(key in nodes, f"{key}: missing frame instance")
+            local = []
+            for art in nodes[key]["art"]:
+                loc = (fig, art["target"])
                 check(
-                    used[key] == n,
-                    f"{key[0]}: {key[1]} requires one linked master per frame, {used[key]} for {n}",
+                    loc not in assigned and index.get(loc) == identity(art),
+                    f"{key}: missing, duplicated or mismatched artwork at {loc}",
                 )
+                assigned.add(loc)
+                local.append(identity(art))
+            if stage in known:
+                empty = omitted(fig, stage)
+                check(
+                    local.count(stage) == (0 if empty else 1),
+                    f"{key}: expected {'no' if empty else 'one'} linked {stage} artwork, got {local}. "
+                    "Identify the source slot and its owning node or label.",
+                )
+
+    verify(profile["native_instances"], base, graphs)
+    if fresh is not profile["native_instances"] or uses is not base:
+        verify(fresh, uses, [fresh_graph] if fresh_graph else [])
 
 
 def validate_portable(p):

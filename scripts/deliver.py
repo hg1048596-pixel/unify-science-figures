@@ -26,6 +26,8 @@ JSON_KEYS = {
     "result_json_required_keys",
     "required_result_keys",
     "required_json_fields",
+    "result_fields",
+    "required_result_json_fields",
 }
 FILES = {
     "required_files",
@@ -33,6 +35,7 @@ FILES = {
     "expected_files",
     "output_files",
     "required_paths",
+    "required_outputs",
 }
 SCHEMAS = {"result_schema", "result_json_schema", "json_schema", "schema"}
 NESTED = {"result_json", "result.json", "result", "metadata"}
@@ -45,6 +48,116 @@ TYPES = {
     "integer": lambda x: type(x) is int,
     "boolean": lambda x: type(x) is bool,
 }
+
+
+def field_role(key):
+    k = re.sub(r"(?<=[a-z])([A-Z])", r"_\1", key).lower().strip()
+    k = re.sub(r"(_paths?|_files?|_urls?|_name)$", "", k)
+    k = re.sub(r"_(?:json|yaml)$", "", k)
+    if k in ("case_id", "caseid"):
+        return "case_id"
+    if k in (
+        "id",
+        "ids",
+        "figure_id",
+        "figure_ids",
+        "panel_id",
+        "panel_ids",
+        "key",
+        "稿号",
+        "图号",
+        "figure",
+    ):
+        return "id"
+    if k in (
+        "config",
+        "profile",
+        "configuration",
+        "reusable_style",
+        "style",
+        "style_guide",
+        "style_config",
+        "style_profile",
+        "style_settings",
+        "series_config",
+        "reuse_config",
+        "style_configuration",
+        "style_spec",
+        "style_rules",
+        "reusable_config",
+        "样式",
+        "配置",
+        "样式配置",
+    ):
+        return "config"
+    if k in (
+        "atlas",
+        "asset_map",
+        "assets_map",
+        "mapping",
+        "map",
+        "asset_mapping",
+        "stage_map",
+        "stage_to_asset",
+        "asset_to_stage",
+        "asset_to_stage_map",
+        "stage_to_asset_map",
+        "asset_stage_map",
+        "asset_stage_mapping",
+        "asset_bindings",
+        "素材",
+        "映射",
+        "素材映射",
+    ):
+        return "mapping"
+    if k in (
+        "svg",
+        "svgs",
+        "vector",
+        "vectors",
+        "editable_svg",
+        "output_svg",
+        "output_svgs",
+        "figure_svg",
+        "svg_figures",
+        "editable_svgs",
+        "unified_svgs",
+        "svg_output",
+        "矢量图",
+        "图稿",
+    ):
+        return "svg"
+    if k in (
+        "png",
+        "pngs",
+        "preview",
+        "previews",
+        "preview_png",
+        "png_preview",
+        "output_png",
+        "output_pngs",
+        "figure_png",
+        "preview_pngs",
+        "png_previews",
+        "预览",
+        "预览图",
+    ):
+        return "png"
+    if k in (
+        "figures",
+        "panels",
+        "diagrams",
+        "figure_outputs",
+        "figure_results",
+        "unified_figures",
+        "图组",
+        "images",
+        "series",
+        "outputs",
+        "artifacts",
+        "files",
+    ):
+        return "figures"
 
 
 def get_all(obj, path):
@@ -68,7 +181,10 @@ def get_all(obj, path):
             elif isinstance(val, list) and part.isdigit() and int(part) < len(val):
                 found.append(val[int(part)])
             else:
-                check(isinstance(val, dict) and part in val, f"missing required field {path!r}")
+                check(
+                    isinstance(val, dict) and part in val,
+                    f"missing required field {path!r}",
+                )
                 found.append(val[part])
         values = found
     return values
@@ -82,7 +198,10 @@ def shape(value, spec, at, notes):
     type_spec = spec.get("type")
     if type_spec:
         types = [type_spec] if isinstance(type_spec, str) else type_spec
-        check(any(t in TYPES and TYPES[t](value) for t in types), f"{at} expected {type_spec!r}")
+        check(
+            any(t in TYPES and TYPES[t](value) for t in types),
+            f"{at} expected {type_spec!r}",
+        )
     if "enum" in spec:
         check(value in spec["enum"], f"{at} not one of permitted values")
     if "const" in spec:
@@ -94,7 +213,10 @@ def shape(value, spec, at, notes):
             f"{at} missing {sorted(set(spec.get('required', [])) - set(value))}",
         )
         if spec.get("additionalProperties") is False:
-            check(set(value) <= set(props), f"extra fields in {at}: {set(value) - set(props)}")
+            check(
+                set(value) <= set(props),
+                f"extra fields in {at}: {set(value) - set(props)}",
+            )
         for name, child in value.items():
             if name in props:
                 shape(child, props[name], f"{at}.{name}", notes)
@@ -137,6 +259,53 @@ def shape(value, spec, at, notes):
         notes.add(f"review schema keywords {sorted(extra)} at {at}")
 
 
+def inline_refs(schema):
+    """Expand simple local pointers used for per-figure structures, without external fetches."""
+    remaining = 4096
+
+    def resolve(node, seen=()):
+        nonlocal remaining
+        remaining -= 1
+        check(remaining >= 0, "schema too large for automatic expansion")
+        if not isinstance(node, dict):
+            return node
+        if "$ref" in node:
+            ref = node["$ref"]
+            check(
+                isinstance(ref, str) and ref.startswith("#/"),
+                "expected a local schema pointer",
+            )
+            check(
+                ref not in seen and len(seen) < 32,
+                "recursive schema needs manual interpretation",
+            )
+            check(
+                set(node)
+                <= {"$ref", "title", "description", "$defs", "definitions", "$schema"},
+                f"review sibling constraints for {ref}",
+            )
+            target = schema
+            for segment in ref[2:].split("/"):
+                key = segment.replace("~1", "/").replace("~0", "~")
+                check(
+                    isinstance(target, dict) and key in target,
+                    f"missing schema pointer {ref}",
+                )
+                target = target[key]
+            return resolve(target, seen + (ref,))
+        obj = {k: v for k, v in node.items() if k not in {"$defs", "definitions"}}
+        if "properties" in node:
+            obj["properties"] = {
+                k: resolve(v, seen) for k, v in node["properties"].items()
+            }
+        for key in ("items", "additionalProperties"):
+            if key in node:
+                obj[key] = resolve(node[key], seen)
+        return obj
+
+    return resolve(schema)
+
+
 def validate_schema(value, spec, notes):
     def no_remote(node):
         if isinstance(node, dict):
@@ -155,12 +324,14 @@ def validate_schema(value, spec, notes):
     try:
         import jsonschema
     except ImportError:
-        shape(value, spec, "result", notes)
+        shape(value, inline_refs(spec), "result", notes)
     else:
         try:
             jsonschema.validate(value, spec)
         except (jsonschema.ValidationError, jsonschema.SchemaError) as e:
-            raise ValueError(f"JSON schema: {list(e.absolute_path)} {e.message[:400]}") from e
+            raise ValueError(
+                f"JSON schema: {list(e.absolute_path)} {e.message[:400]}"
+            ) from e
 
 
 def relative(name):
@@ -169,17 +340,25 @@ def relative(name):
 
 def check_pairs(result, ledger, pair_fields=None, id_field=None):
     """Existence alone cannot detect a pair of swapped previews."""
-    planned = {it["svg"]: (it["png"], it["id"]) for it in ledger["figures"] if it.get("png")}
+    planned = {
+        it["svg"]: (it["png"], it["id"]) for it in ledger["figures"] if it.get("png")
+    }
     confirmed = set()
 
     def one(svg, png, key=None):
-        check(isinstance(svg, str) and isinstance(png, str), "expected two figure paths")
+        check(
+            isinstance(svg, str) and isinstance(png, str), "expected two figure paths"
+        )
         source, preview = relative(svg), relative(png)
         check(source in planned, f"unrecognized SVG in figure pair: {svg}")
         target, figure_id = planned[source]
-        check(preview == target, f"wrong preview for {svg}: expected {target}, got {png}")
+        check(
+            preview == target, f"wrong preview for {svg}: expected {target}, got {png}"
+        )
         if key is not None:
-            check(str(key) == str(figure_id), f"{svg} belongs to {figure_id}, got {key}")
+            check(
+                str(key) == str(figure_id), f"{svg} belongs to {figure_id}, got {key}"
+            )
         confirmed.add(source)
 
     def visit(value):
@@ -194,15 +373,21 @@ def check_pairs(result, ledger, pair_fields=None, id_field=None):
             ("svg", "preview_png"),
             ("svg_path", "preview_path"),
             ("svg", "preview"),
+            ("svg_paths", "png_paths"),
+            ("svg_files", "png_files"),
+            ("svgs", "pngs"),
+            ("svg_paths", "preview_paths"),
         ):
             a, b = value.get(left), value.get(right)
             if isinstance(a, str) and isinstance(b, str) and relative(a) in planned:
-                one(a, b, value.get("figure_id"))
+                one(a, b, value.get("figure_id", value.get("id")))
             elif (
                 isinstance(a, list)
                 and isinstance(b, list)
                 and a
-                and all(isinstance(item, str) and relative(item) in planned for item in a)
+                and all(
+                    isinstance(item, str) and relative(item) in planned for item in a
+                )
             ):
                 check(len(a) == len(b), "unequal SVG and PNG lists")
                 for s, p in zip(a, b):
@@ -212,8 +397,8 @@ def check_pairs(result, ledger, pair_fields=None, id_field=None):
 
     if pair_fields:
         left, right = pair_fields
-        svgs, pngs = get_all(result, left), get_all(result, right)
-        ids = get_all(result, id_field) if id_field else [None] * len(svgs)
+        svgs, pngs = field_values(result, left), field_values(result, right)
+        ids = field_values(result, id_field) if id_field else [None] * len(svgs)
         check(
             len(svgs) == len(pngs) == len(ids) == len(planned),
             "figure pair count differs from plan",
@@ -225,6 +410,133 @@ def check_pairs(result, ledger, pair_fields=None, id_field=None):
         check(not id_field, "use --id-field with --pair-fields")
         visit(result)
     return sorted(confirmed), sorted(set(planned) - confirmed)
+
+
+def file_entry(entry):
+    """A mixed required list can hold both files and paths to JSON fields."""
+    if isinstance(entry, dict):
+        return any(k in entry for k in ("filename", "file", "path")) and not any(
+            k in entry for k in ("field", "key")
+        )
+    if not isinstance(entry, str):
+        return False
+    if entry.startswith(("$.", "/")) and not entry.startswith("/app/output/"):
+        return False
+    if re.search(r"\[(?:\*|\d*)\]|\.\*\.", entry):
+        return False
+    stem, _, ext = entry.lower().rpartition(".")
+    if field_role(stem) == "figures":
+        return False
+    return bool(stem) and ext in {
+        "png",
+        "svg",
+        "json",
+        "csv",
+        "yaml",
+        "yml",
+        "toml",
+        "txt",
+        "md",
+        "css",
+        "pdf",
+        "jpg",
+        "jpeg",
+        "webp",
+        "tiff",
+    }
+
+
+def requirements(contract):
+    """Use the same file/field classification for planning and for delivery."""
+    notes, fields, files, schemas = set(), [], ["result.json"], []
+
+    def collect(value, is_file, key):
+        if isinstance(value, dict):
+            if any(k in value for k in ("path", "filename", "field", "key")):
+                value = [value]
+            elif is_file and not all(Path(k).suffix for k in value):
+                for section in value.values():
+                    collect(section, True, key)
+                return
+            else:
+                value = list(value)
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, list):
+            notes.add(f"interpret {key} manually")
+            return
+        for item in value:
+            if isinstance(item, dict) and item.get("required") is False:
+                continue
+            if isinstance(item, dict):
+                candidate = (
+                    ("path", "filename", "file", "name")
+                    if is_file
+                    else ("field", "key", "name", "path")
+                )
+                item = next((item[c] for c in candidate if c in item), None)
+            if not isinstance(item, str) or not item:
+                notes.add(f"unrecognized entry in {key}")
+            elif is_file:
+                if any(c in item for c in "*?{}<>") or not Path(item).suffix:
+                    notes.add(f"resolve file specification {item!r}")
+                else:
+                    files.append(relative(item))
+            else:
+                fields.append(item)
+
+    def visit(obj, path):
+        if not isinstance(obj, dict):
+            notes.add(f"read {path} directly")
+            return
+        structured = (
+            "properties" in obj or obj.get("type") == "object" or "$schema" in obj
+        )
+        if structured:
+            schemas.append((path, obj))
+        for key, val in obj.items():
+            if key in FILES:
+                collect(val, True, key)
+            elif key in JSON_KEYS:
+                collect(val, False, key)
+            elif key == "required" and not structured:
+                for entry in val if isinstance(val, list) else [val]:
+                    collect([entry], file_entry(entry), key)
+            elif key == "required":
+                continue  # Schema required contains literal property names, not paths.
+            elif key in SCHEMAS and isinstance(val, dict):
+                if {"$schema", "$ref", "properties", "type", "required"} & set(val):
+                    schemas.append((path + "." + key, val))
+                else:
+                    notes.add(f"interpret {path}.{key} manually")
+            elif key in NESTED:
+                if isinstance(val, list):
+                    collect(val, False, key)
+                else:
+                    visit(val, path + "." + key)
+            elif key not in {
+                "$schema",
+                "title",
+                "description",
+                "type",
+                "properties",
+                "additionalProperties",
+                "$defs",
+                "definitions",
+            }:
+                notes.add(f"inspect {path}.{key}")
+
+    visit(contract or {}, "output_contract")
+    if not contract:
+        notes.add("check task.md for all deliverables")
+    return list(dict.fromkeys(files)), list(dict.fromkeys(fields)), schemas, notes
+
+
+def field_values(result, path):
+    values = get_all(result, path)
+    if len(values) == 1 and isinstance(values[0], list):
+        return values[0]
+    return values
 
 
 def check_contract(case, result, names, *, required=(), file_fields=()):
@@ -266,88 +578,37 @@ def check_contract(case, result, names, *, required=(), file_fields=()):
             ),
             f"config points at mapping: {val}",
         )
-    notes, fields, files, schemas = set(), set(required), set(), []
-    files.add("result.json")
-
-    def collect(value, is_file, key):
-        if isinstance(value, dict):
-            value = list(value)
-        if isinstance(value, str):
-            value = [value]
-        if not isinstance(value, list):
-            notes.add(f"interpret {key} manually")
-            return
-        for item in value:
-            if isinstance(item, dict) and item.get("required") is False:
-                continue
-            if isinstance(item, dict):
-                candidate = (
-                    ("path", "filename", "file", "name")
-                    if is_file
-                    else ("field", "key", "name", "path")
-                )
-                item = next((item[c] for c in candidate if c in item), None)
-            if not isinstance(item, str) or not item:
-                notes.add(f"unrecognized entry in {key}")
-            elif is_file:
-                if any(c in item for c in "*?{}<>") or not Path(item).suffix:
-                    notes.add(f"resolve file specification {item!r}")
-                else:
-                    files.add(relative(item))
-            else:
-                fields.add(item)
-
-    def visit(obj, path):
-        if not isinstance(obj, dict):
-            notes.add(f"read {path} directly")
-            return
-        structured = "properties" in obj or obj.get("type") == "object" or "$schema" in obj
-        if structured:
-            validate_schema(result, obj, notes)
-            schemas.append(path)
-        for key, val in obj.items():
-            if key in FILES:
-                collect(val, True, key)
-            elif key in JSON_KEYS:
-                collect(val, False, key)
-            elif key == "required" and isinstance(val, list):
-                for entry in val:
-                    file_like = (
-                        not structured
-                        and isinstance(entry, str)
-                        and bool(re.search(r"\.(?:png|svg|pdf|csv|json|txt|md|jpg|yaml)$", entry))
-                    )
-                    collect([entry], file_like, key)
-            elif key in SCHEMAS and isinstance(val, dict):
-                if "$schema" in val or "properties" in val or "type" in val or "required" in val:
-                    validate_schema(result, val, notes)
-                    schemas.append(path + "." + key)
-                else:
-                    notes.add(f"interpret {path}.{key} manually")
-            elif key in NESTED:
-                if isinstance(val, list):
-                    collect(val, False, key)
-                else:
-                    visit(val, path + "." + key)
-            elif key not in {
-                "$schema",
-                "title",
-                "description",
-                "type",
-                "properties",
-                "additionalProperties",
-                "$defs",
-                "definitions",
-            }:
-                notes.add(f"inspect {path}.{key}")
-
-    visit(contract, "output_contract")
-    if not contract:
-        notes.add("check task.md for all deliverables")
+    paths, keys, schemas, notes = requirements(contract)
+    fields, files = set(keys) | set(required), set(paths)
+    for _, schema in schemas:
+        validate_schema(result, schema, notes)
     for field in fields:
         get_all(result, field)
+
+    def figure_paths(node):
+        if isinstance(node, list):
+            for child in node:
+                figure_paths(child)
+        elif isinstance(node, dict):
+            for key, val in node.items():
+                role = field_role(key)
+                if role in {"svg", "png"} and isinstance(val, (str, list)):
+                    items = val if isinstance(val, list) else [val]
+                    check(items, f"empty figure paths in {key}")
+                    for ref in items:
+                        check(
+                            isinstance(ref, str) and ref.lower().endswith("." + role),
+                            f"wrong {role} file at {key}: {ref!r}",
+                        )
+                        files.add(relative(ref))
+                else:
+                    figure_paths(val)
+
+    figure_paths(result)
     for pointer in file_fields:
-        for val in get_all(result, pointer):
+        refs = field_values(result, pointer)
+        check(refs, f"empty path list in {pointer}")
+        for val in refs:
             check(isinstance(val, str) and val, f"invalid path in {pointer}")
             files.add(relative(val))
     missing = files - names
@@ -355,7 +616,7 @@ def check_contract(case, result, names, *, required=(), file_fields=()):
     return {
         "checked_fields": sorted(fields),
         "checked_files": sorted(files),
-        "schemas": schemas,
+        "schemas": [key for key, _ in schemas],
         "manual_review": sorted(notes),
     }
 
@@ -382,7 +643,10 @@ def collect_delivery(args):
     check("result.json" not in names, "put result.json outside draft")
     check(not any(p.is_symlink() for p in stage.rglob("*")), "symlinks in draft")
     actual = {p.relative_to(stage).as_posix() for p in stage.rglob("*") if p.is_file()}
-    check(names == actual, f"draft mismatch: extra {actual - names}, missing {names - actual}")
+    check(
+        names == actual,
+        f"draft mismatch: extra {actual - names}, missing {names - actual}",
+    )
     bundle = {}
     for name in sorted(names):
         p = under(stage, name)
@@ -401,7 +665,10 @@ def collect_delivery(args):
     return bundle, report
 
 
-def deliver(bundle, output):
+def deliver(bundle, output, *, draft=False):
+    check(
+        ("result.json" in bundle) != draft, "only a working draft may omit result.json"
+    )
     # Handle a mounted directory without replacing or deleting the mount point.
     path = Path(output)
     check(not path.is_symlink(), "output directory is a symlink")
@@ -417,14 +684,19 @@ def deliver(bundle, output):
             under(path, name).read_bytes() == bundle[name],
             f"different file already exists: {name}; inspect before replacing",
         )
-    for name in [n for n in bundle if n != "result.json"] + ["result.json"]:
+    for name in [n for n in bundle if n != "result.json"] + (
+        [] if draft else ["result.json"]
+    ):
         dst = under(path, name)
         if name not in existing:
             dst.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as tmp:
                 tmp.write(bundle[name])
             os.replace(tmp.name, dst)
-        check(digest(dst.read_bytes()) == digest(bundle[name]), f"readback failed at {name}")
+        check(
+            digest(dst.read_bytes()) == digest(bundle[name]),
+            f"readback failed at {name}",
+        )
 
 
 def main():
@@ -454,10 +726,14 @@ def main():
         metavar=("SVG_FIELD", "PNG_FIELD"),
         help="check every SVG and PNG pair, including completeness",
     )
-    parser.add_argument("--id-field", help="also match each pair to the expected figure id")
+    parser.add_argument(
+        "--id-field", help="also match each pair to the expected figure id"
+    )
     parser.add_argument("--out", help="copy after validation; default is check only")
     parser.add_argument(
-        "--reviewed", action="store_true", help="confirm manual comparison to case and task"
+        "--reviewed",
+        action="store_true",
+        help="confirm manual comparison to case and task",
     )
     args = parser.parse_args()
     bundle, report = collect_delivery(args)
