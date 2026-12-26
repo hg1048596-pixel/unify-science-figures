@@ -15,12 +15,17 @@ def table(spec, root):
         return {}, {}
     data = under(root, spec["file"]).read_bytes()
     if spec.get("sha256"):
-        check(spec["sha256"] == digest(data), "term table changed; review it before updating the lock")
+        check(
+            spec["sha256"] == digest(data),
+            "term table changed; review it before updating the lock",
+        )
     rows = csv.DictReader(
         io.StringIO(data.decode("utf-8-sig"), newline=""), delimiter=spec.get("delimiter", ",")
     )
     From, To = spec["from"], spec["to"]
-    check(rows.fieldnames and {From, To} <= set(rows.fieldnames), f"term columns: {rows.fieldnames}")
+    check(
+        rows.fieldnames and {From, To} <= set(rows.fieldnames), f"term columns: {rows.fieldnames}"
+    )
     mapping = {}
     for i, row in enumerate(rows, 2):
         if any(row.get(k) != v for k, v in spec.get("where", {}).items()):

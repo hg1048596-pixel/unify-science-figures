@@ -54,7 +54,9 @@ def compile_css(root):
             pairs = declarations(m[2])
             for selector in m[1].split(","):
                 selector = selector.strip()
-                check(not re.search(r"[:+~]", selector), f"flatten complex CSS selector {selector!r}")
+                check(
+                    not re.search(r"[:+~]", selector), f"flatten complex CSS selector {selector!r}"
+                )
                 parts = re.split(r"\s*>\s*", selector)
                 check(all(parts), f"empty selector in {selector!r}")
                 candidates = ix.select(parts[-1])
@@ -82,7 +84,9 @@ def compile_css(root):
             values = best[el]
             el.set(
                 "style",
-                ";".join(f"{k}:{v}" for k, (_, v) in sorted(values.items(), key=lambda x: x[1][0])),
+                ";".join(
+                    f"{k}:{v}" for k, (_, v) in sorted(values.items(), key=lambda x: x[1][0])
+                ),
             )
 
 

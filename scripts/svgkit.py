@@ -56,7 +56,9 @@ def read_json(path):
         raise ValueError(f"non-finite JSON value {value}")
 
     return json.loads(
-        Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique, parse_constant=nonfinite
+        Path(path).read_text(encoding="utf-8-sig"),
+        object_pairs_hook=unique,
+        parse_constant=nonfinite,
     )
 
 
@@ -93,7 +95,9 @@ def length(value):
     check(m, f"expected a fixed SVG length, got {value!r}")
     return (
         float(m[1])
-        * {None: 1, "px": 1, "mm": 96 / 25.4, "cm": 96 / 2.54, "in": 96, "pt": 96 / 72, "pc": 16}[m[2]]
+        * {None: 1, "px": 1, "mm": 96 / 25.4, "cm": 96 / 2.54, "in": 96, "pt": 96 / 72, "pc": 16}[
+            m[2]
+        ]
     )
 
 
@@ -187,7 +191,9 @@ def safe_tree(root):
                 else:
                     check(
                         name == "image"
-                        and re.fullmatch(r"data:image/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/=\s]+", v),
+                        and re.fullmatch(
+                            r"data:image/(?:png|jpeg|webp);base64,[a-zA-Z0-9+/=\s]+", v
+                        ),
                         f"embed local images before rendering, unexpected href {v[:70]!r}",
                     )
             if attr == "style" or "url" in v.lower() and attr != "href":
@@ -252,7 +258,9 @@ class Index:
     def __init__(self, root, original=None):
         self.root = root
         self.nodes = [e for e in root.iter() if original is None or e in original.ord]
-        self.ord = {el: i if original is None else original.ord[el] for i, el in enumerate(self.nodes)}
+        self.ord = {
+            el: i if original is None else original.ord[el] for i, el in enumerate(self.nodes)
+        }
         self.numbered = {i: el for el, i in self.ord.items()}
         self.up = {c: el for el in root.iter() for c in el}
 
@@ -282,7 +290,10 @@ class Index:
                     found.add(self.numbered[idx])
                 continue
             parts = PIECE.findall(s)
-            check(parts and "".join(parts) == re.sub(r"\s+(?![^\[]*\])", "", s), f"bad selector {s!r}")
+            check(
+                parts and "".join(parts) == re.sub(r"\s+(?![^\[]*\])", "", s),
+                f"bad selector {s!r}",
+            )
             tests = [simple(x) for x in reversed(parts)]
             for el in self.nodes:
                 if tests[0](el):
@@ -290,7 +301,8 @@ class Index:
                     if all(any(t(p) for p in parents) for t in tests[1:]):
                         found.add(el)
         check(
-            count is None or len(found) == count, f"{selector!r} matched {len(found)}, expected {count}"
+            count is None or len(found) == count,
+            f"{selector!r} matched {len(found)}, expected {count}",
         )
         return sorted(found, key=self.ord.get)
 
@@ -352,7 +364,10 @@ LABEL = {
 
 def declarations(s):
     return [
-        (k.strip(), v.strip()) for part in s.split(";") if ":" in part for k, v in [part.split(":", 1)]
+        (k.strip(), v.strip())
+        for part in s.split(";")
+        if ":" in part
+        for k, v in [part.split(":", 1)]
     ]
 
 
@@ -377,7 +392,8 @@ def explicit_transform(el):
         el.attrib.pop("transform", None)
     else:
         check(
-            parts and re.sub(r"\s+", "", "".join(m[0] for m in parts)) == re.sub(r"\s+", "", value),
+            parts
+            and re.sub(r"\s+", "", "".join(m[0] for m in parts)) == re.sub(r"\s+", "", value),
             f"resolve CSS transform {value!r} to an SVG matrix",
         )
         transforms = []
@@ -431,7 +447,9 @@ def paint(el, patch, *, important=False):
     css = [(k, v) for k, v in old if k not in patch]
     for k, v in patch.items():
         check(
-            isinstance(v, (int, float, str)) and str(v).strip() and not any(c in str(v) for c in ";{}!"),
+            isinstance(v, (int, float, str))
+            and str(v).strip()
+            and not any(c in str(v) for c in ";{}!"),
             f"invalid {k} value {v!r}",
         )
         val = str(v).strip()
@@ -446,7 +464,7 @@ def paint(el, patch, *, important=False):
         el.attrib.pop("style", None)
 
 
-def bounds(el):
+def bounds(el, ix=None):
     style = dict(declarations(el.get("style", "")))
 
     def get(attr):
@@ -455,6 +473,15 @@ def bounds(el):
     if tag(el) in {"circle", "ellipse"}:
         rx, ry = (get("r"), get("r")) if tag(el) == "circle" else (get("rx"), get("ry"))
         return box4((get("cx") - rx, get("cy") - ry, 2 * rx, 2 * ry))
+    if tag(el) == "use" and ix is not None:
+        ref = el.get("href") or el.get("{" + XLINK + "}href", "")
+        check(ref.startswith("#"), "a use slot needs a local fragment")
+        target = ix.by_id(ref[1:])
+        if tag(target) in {"rect", "ellipse", "circle", "image"}:
+            check(not target.get("transform"), "give an explicit box for transformed use artwork")
+            x, y, w, h = bounds(target)
+            return box4((x + get("x"), y + get("y"), w, h))
+        check(tag(target) in {"svg", "symbol"}, "supply a local box for this use slot")
     return box4((get("x"), get("y"), get("width"), get("height")))
 
 
@@ -570,7 +597,9 @@ def replace_or_add(ix, original, icon, mode):
                 or k.startswith("data-")
             },
         )
-        envelope.attrib.update({k: v for k, v in declarations(original.get("style", "")) if k in layout})
+        envelope.attrib.update(
+            {k: v for k, v in declarations(original.get("style", "")) if k in layout}
+        )
         envelope.append(icon)
         envelope.tail = original.tail
         parent.remove(original)

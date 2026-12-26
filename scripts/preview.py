@@ -167,7 +167,32 @@ def raster(svg, size, engine):
     raise ValueError(f"unknown renderer {engine}")
 
 
-def render(svg, size, prefer="auto", allow_blank=False):
+def export_grid(root, size, engine):
+    # One rasterization of the complete vector scene. Use more samples per
+    # output pixel when the scene embeds a downscaled raster icon. Its original
+    # PNG remains byte-identical in both the editable SVG and the profile.
+    scale = min(4, math.isqrt(24000000 // (size[0] * size[1])))
+    if scale < 2 or Image is None or not any(tag(e) == "image" for e in root.iter()):
+        return raster(xml(root), size, engine)
+    grid = [n * scale for n in size]
+    saved = root.get("width"), root.get("height")
+    try:
+        root.set("width", str(grid[0]))
+        root.set("height", str(grid[1]))
+        buf = raster(xml(root), grid, engine)
+    finally:
+        root.set("width", saved[0])
+        root.set("height", saved[1])
+    with Image.open(io.BytesIO(buf)) as canvas:
+        check(canvas.size == tuple(grid), "renderer ignored export grid")
+        # Integrate alpha and colour across the same area for each output pixel.
+        image = canvas.convert("RGBA").resize(tuple(size), Image.Resampling.BOX)
+        sink = io.BytesIO()
+        image.save(sink, format="PNG")
+        return sink.getvalue()
+
+
+def render(svg, size, prefer="auto", allow_blank=False, *, same_export_grid=False):
     # Fix the requested pixel grid before rasterization. Engines can otherwise
     # round a half pixel in different directions or silently ignore the height.
     root = parse(svg)
@@ -180,7 +205,7 @@ def render(svg, size, prefer="auto", allow_blank=False):
     errors = []
     for engine in ENGINES if prefer == "auto" else [prefer]:
         try:
-            data = raster(svg, size, engine)
+            data = raster(svg, size, engine) if allow_blank and not same_export_grid else export_grid(root, size, engine)
             png_check(data, size, allow_blank=allow_blank)
             return data, engine
         except (
@@ -219,7 +244,9 @@ def slot_mask(root, ident, box, size, engine):
     parent.append(element("rect", rect))
     region, _ = render(xml(canvas), size, engine, allow_blank=True)
     image = pixels(region)
-    return ImageChops.subtract(image.getchannel(1), image.getchannel(0)).point(lambda c: 255 if c else 0)
+    return ImageChops.subtract(image.getchannel(1), image.getchannel(0)).point(
+        lambda c: 255 if c else 0
+    )
 
 
 def visible_groups(root, png, size, engine, ids, slots=None):
@@ -229,7 +256,7 @@ def visible_groups(root, png, size, engine, ids, slots=None):
     base = pixels(png)
     out = {}
     for ident in ids:
-        alternative, _ = render(without_group(root, ident), size, engine, allow_blank=True)
+        alternative, _ = render(without_group(root, ident), size, engine, allow_blank=True, same_export_grid=True)
         comparison = pixels(alternative)
         diff = ImageChops.difference(base, comparison)
         combined = diff.getchannel(0)
@@ -240,6 +267,13 @@ def visible_groups(root, png, size, engine, ids, slots=None):
         bounds = mask.getbbox()
         check(count and bounds, f"no visible contribution from #{ident}")
         out[ident] = {"changed_pixels": count, "bbox_xyxy": bounds}
+        # Summarise the measured silhouette in a position-independent 24 x 24
+        # occupancy grid. The preview itself is never resampled or modified.
+        box_filter = getattr(Image, "Resampling", Image).BOX
+        grid = mask.crop(bounds).resize((24, 24), box_filter)
+        out[ident]["mask_24"] = (
+            grid.point(lambda v: 255 if v >= 64 else 0, mode="1").tobytes().hex()
+        )
         if slots and ident in slots:
             from PIL import ImageFilter
 

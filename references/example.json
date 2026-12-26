@@ -1,6 +1,7 @@
 {
   "style_source": "inputs/visual.json",
   "config": "series.json",
+  "size_space": "viewport",
   "map_out": "mapping.json",
   "roles": {
     "box": {"fill": "$style.surface", "stroke": "$style.edge", "stroke-width": 2, "rx": 8},
@@ -21,12 +22,14 @@
       "id": "overview", "src": "inputs/overview.svg", "svg": "overview.svg", "png": "overview.png",
       "counts": {"g.node": 3, ".connection": 2, "text.label": 3},
       "orientation": "left-to-right",
+      "expect_stages": {"observe": 1},
       "places": [{"stage": "observe", "select": "#detector-slot", "pad": 2}]
     },
     {
       "id": "detail", "src": "inputs/detail.svg", "svg": "detail.svg", "png": "detail.png",
       "counts": {"g.node": 2, ".connection": 1, "text.label": 2},
       "orientation": "top-to-bottom",
+      "expect_stages": {"observe": 1},
       "places": [{"stage": "observe", "mode": "append", "select": "#measurement", "box": [6, 8, 48, 48]}]
     }
   ]

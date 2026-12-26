@@ -10,7 +10,8 @@ from collections import Counter
 from pathlib import Path
 from xml.etree.ElementTree import ParseError
 
-from labels import labels, standardize, table
+from appearance import inspect_roles, local_patch, primitive_sequence, review_series
+from labels import labels, slots, standardize, table
 from masters import compile_css, extract
 from preview import Image, png_check, render, render_size, visible_groups
 from svgkit import (
@@ -100,7 +101,7 @@ def load_locked(root, spec, key):
     return data
 
 
-def apply_rules(ix, roles, rules, important):
+def apply_rules(ix, roles, rules, important, space="local", display_width=None):
     applied, native = [], []
     for rule in rules:
         role = rule.get("role")
@@ -108,13 +109,14 @@ def apply_rules(ix, roles, rules, important):
         targets = ix.select(rule["select"], rule.get("count"))
         check(targets or rule.get("optional"), f"unmatched rule {rule['select']}")
         for el in targets:
-            paint(el, patch, important=important)
+            local = local_patch(ix, el, patch, rule.get("size_space", space), display_width)
+            paint(el, local, important=important)
             if "stage" in rule:
                 check(
                     isinstance(rule["stage"], str) and rule["stage"] and role,
                     "a native stage needs a stable stage string and a named role",
                 )
-                native.append((el, rule["stage"], role, patch))
+                native.append((el, rule["stage"], role, local))
         applied.append(
             {
                 "role": role,
@@ -152,6 +154,7 @@ def native_usage(ix, native, fig, sha):
                 "properties": patch,
                 "target": ix.key(el),
                 "shape": tag(el),
+                "primitives": primitive_sequence(ix, el),
                 "source": fig["src"],
                 "sha256": sha,
             }
@@ -183,7 +186,9 @@ def probe_tree(ix, native, uses, fig):
             current.set("id", ident)
             generated[ident] = ix.key(el)
         ids.append(ident)
-    return copy_root, list(dict.fromkeys(ids)), generated
+    stages = {item["element_id"]: item["stage"] for item in uses}
+    stages.update({copies[el].get("id"): stage for el, stage, *_ in native})
+    return copy_root, list(dict.fromkeys(ids)), generated, stages
 
 
 def visual_position(ix, el):
@@ -246,11 +251,67 @@ def assert_protected(before, after):
         )
 
 
+def from_nodes(ix, spec):
+    """Bind by an explicit dictionary of original labels, never by reading order."""
+    if spec is None:
+        return [], {}
+    nodes = ix.select(spec["nodes"], spec.get("count"))
+    check(nodes and all(tag(e) == "g" for e in nodes), "node_map.nodes must select source groups")
+    labels_in = set(ix.select(spec["labels"]))
+    targets = set(ix.select(spec["slots"])) if "slots" in spec else None
+    check(targets is not None or "box" in spec, "node_map requires slots or an append box")
+    mapping = spec["by_label"]
+    check(
+        isinstance(mapping, dict) and mapping, "node_map requires an explicit by_label dictionary"
+    )
+    calls, sources = [], {}
+    for node in nodes:
+        check(not set(ix.ancestors(node)).intersection(nodes), "node_map groups overlap")
+
+        def only(pool, name, node=node):
+            found = [e for e in node.iter() if e in pool]
+            check(len(found) == 1, f"{ix.key(node)} needs one {name}, found {len(found)}")
+            return found[0]
+
+        label = only(labels_in, "label")
+        check(tag(label) in {"text", "tspan", "textPath"}, "expected editable node label")
+        value = "".join(run for _, _, run in slots(label)).strip()
+        check(value and value in mapping, f"{ix.key(node)}: unmapped source label {value!r}")
+        stage = mapping[value]
+        if stage is None:
+            continue
+        target = only(targets, "slot") if targets is not None else node
+        attr = spec.get("stage_attr")
+        if attr:
+            declared = {ix.key(e): e.get(attr) for e in (node, target) if e.get(attr) is not None}
+            check(
+                declared and all(v == stage for v in declared.values()),
+                f"{ix.key(node)}: {attr} disagrees with label {value!r}: {declared}",
+            )
+        key = ix.key(target)
+        sources[key] = {
+            "source_node": ix.key(node),
+            "source_label": value,
+            "label_target": ix.key(label),
+        }
+        calls.append(
+            {
+                "stage": stage,
+                "select": key,
+                "mode": "replace" if targets is not None else "append",
+                **{k: spec[k] for k in ("box", "pad") if k in spec},
+            }
+        )
+    return calls, sources
+
+
 def place_icons(ix, spec, assets, data, bindings, *, fig_id):
     removed, uses, touched = set(), [], set()
     for place in spec:
         stage = place["stage"]
-        check(isinstance(stage, str) and stage, "each placement needs a non-empty stage identifier")
+        check(
+            isinstance(stage, str) and stage, "each placement needs a non-empty stage identifier"
+        )
         key = place.get("asset", bindings.get(stage))
         check(key in assets, f"missing asset binding for {stage!r}: {key!r}")
         check(key == bindings.setdefault(stage, key), f"inconsistent binding for {stage}")
@@ -258,12 +319,15 @@ def place_icons(ix, spec, assets, data, bindings, *, fig_id):
         targets = ix.select(place["select"], place.get("count", 1))
         check(targets, "empty placement")
         for target in targets:
-            check(target not in removed and not set(ix.ancestors(target)) & removed, "detached target")
+            check(
+                target not in removed and not set(ix.ancestors(target)) & removed,
+                "detached target",
+            )
             if mode == "replace":
                 check(not set(target.iter()) & touched, "overlapping icon replacement targets")
                 removed.add(target)
             touched.add(target)
-            frame = box4(place["box"]) if "box" in place else bounds(target)
+            frame = box4(place["box"]) if "box" in place else bounds(target, ix)
             pad = float(place.get("pad", 0))
             check(pad >= 0, "negative padding")
             x, y, w, h = frame
@@ -308,26 +372,59 @@ def process_figure(fig, plan, source, assets, data, bindings, terms, *, engine, 
         for el in root.iter():
             explicit_transform(el)
     else:
-        check(not fig.get("places"), "scope complex host CSS before inserting artwork")
+        check(
+            not (fig.get("places") or plan.get("places")),
+            "scope complex host CSS before inserting artwork",
+        )
     ix = Index(root)
     counts = fig.get("counts", {})
     starting = proof(ix, counts)
     original = labels(root)
+    from_labels, sources = from_nodes(ix, fig.get("node_map", plan.get("node_map")))
+    check(
+        not (from_labels and fig.get("keep_css")),
+        "scope complex host CSS before inserting artwork",
+    )
     important = any(
-        "!important" in str(e.get("style", "")) or tag(e) == "style" and "!important" in (e.text or "")
+        "!important" in str(e.get("style", ""))
+        or tag(e) == "style"
+        and "!important" in (e.text or "")
         for e in root.iter()
     )
     rules = plan.get("rules", []) + fig.get("rules", [])
-    changes, native = apply_rules(ix, plan.get("roles", {}), rules, important)
+    changes, native = apply_rules(
+        ix,
+        plan.get("roles", {}),
+        rules,
+        important,
+        fig.get("size_space", plan.get("size_space", "local")),
+        fig.get("display_width"),
+    )
     term_spec = {**plan.get("terms", {}), **fig.get("term_scope", {})}
     edited, hits = standardize(ix, term_spec, terms if fig.get("apply_terms", True) else {})
     final_text = labels(root)
     if "expect_labels" in fig:
         check(
-            final_text == fig["expect_labels"], f"label sequence mismatch in {fig['id']}: {final_text}"
+            final_text == fig["expect_labels"],
+            f"label sequence mismatch in {fig['id']}: {final_text}",
         )
-    uses = place_icons(ix, fig.get("places", []), assets, data, bindings, fig_id=fig["id"])
+    places = from_labels + plan.get("places", []) + fig.get("places", [])
+    uses = place_icons(ix, places, assets, data, bindings, fig_id=fig["id"])
+    for placement in uses[: len(from_labels)]:
+        placement.update(sources[placement["target"]])
     retained = native_usage(ix, native, fig, digest(source))
+    if "expect_stages" in fig:
+        got = Counter(item["stage"] for item in uses + retained)
+        expected = fig["expect_stages"]
+        check(
+            isinstance(expected, dict)
+            and all(isinstance(k, str) and type(v) is int and v >= 0 for k, v in expected.items()),
+            "expect_stages needs per-stage integer counts",
+        )
+        check(
+            dict(got) == {k: v for k, v in expected.items() if v},
+            f"stage counts {dict(got)} differ from expected {expected}",
+        )
     safe_tree(root)
     # Preserve source object identity even if replacement removed several nested
     # descendants. A later @index must never start pointing at a different node.
@@ -350,6 +447,7 @@ def process_figure(fig, plan, source, assets, data, bindings, terms, *, engine, 
         "term_edits": edited,
         "protected": starting,
         "applied": changes,
+        "appearance": inspect_roles(survivors, changes, fig.get("display_width")),
         "placements": uses,
         "native_instances": retained,
     }
@@ -364,8 +462,10 @@ def process_figure(fig, plan, source, assets, data, bindings, terms, *, engine, 
         if fig.get("png"):
             summary["png"] = fig["png"]
         if probe != "off":
-            trial, group_ids, generated = probe_tree(ix, native, uses, fig)
+            trial, group_ids, generated, stages = probe_tree(ix, native, uses, fig)
             summary["probe_sources"] = generated
+            summary["stage_probes"] = stages
+            summary["display_width"] = fig.get("display_width")
             summary["visibility"] = visible_groups(
                 trial, png, size, which, group_ids, {p["element_id"]: p["box"] for p in uses}
             )
@@ -383,7 +483,10 @@ def build(plan, root, art, *, engine="auto", probe="off"):
 
     def add(name, content, extension=None):
         under(Path.cwd(), name)
-        check(not extension or Path(name).suffix.lower() == extension, f"expected {extension}: {name}")
+        check(
+            not extension or Path(name).suffix.lower() == extension,
+            f"expected {extension}: {name}",
+        )
         check(
             name.casefold() not in {s.casefold() for s in artifacts}
             and name.casefold() != "result.json",
@@ -412,7 +515,9 @@ def build(plan, root, art, *, engine="auto", probe="off"):
         origin = item.get("origin", "provided")
         check(origin in {"provided", "generated", "derived"}, f"unknown asset origin {origin}")
         if origin == "generated":
-            check(item.get("tool") and item.get("prompt"), f"record actual tool and prompt for {key}")
+            check(
+                item.get("tool") and item.get("prompt"), f"record actual tool and prompt for {key}"
+            )
         if origin == "derived":
             check(item.get("basis"), f"state the source and edit for {key}")
         blob = load_locked(root if origin == "provided" else art, item, "src")
@@ -432,7 +537,9 @@ def build(plan, root, art, *, engine="auto", probe="off"):
                     all("stage" not in r for r in asset_rules),
                     "bind stages in figures, not master parts",
                 )
-                apply_rules(Index(parsed), resolve(plan.get("roles", {}), sources), asset_rules, False)
+                apply_rules(
+                    Index(parsed), resolve(plan.get("roles", {}), sources), asset_rules, False
+                )
                 safe_tree(parsed)
                 blob = xml(parsed)
             raw_assets[key] = xml(parsed)
@@ -452,12 +559,23 @@ def build(plan, root, art, *, engine="auto", probe="off"):
     check(all(a in assets for a in bindings.values()), "binding refers to an undeclared asset")
     for n, fig in enumerate(active["figures"]):
         key = fig["id"]
-        check(isinstance(key, str) and key and key not in ids, f"duplicate or blank figure id {key!r}")
+        check(
+            isinstance(key, str) and key and key not in ids,
+            f"duplicate or blank figure id {key!r}",
+        )
         ids.add(key)
         source = load_locked(root, plan["figures"][n], "src")
         try:
             svg, png, rec, hits = process_figure(
-                fig, active, source, assets, raw_assets, bindings, terms, engine=engine, probe=probe
+                fig,
+                active,
+                source,
+                assets,
+                raw_assets,
+                bindings,
+                terms,
+                engine=engine,
+                probe=probe,
             )
         except Exception as exc:
             raise ValueError(f"{key}: {exc}") from exc
@@ -476,8 +594,13 @@ def build(plan, root, art, *, engine="auto", probe="off"):
                 asset["count"] == used[name],
                 f"asset {name}: expected {asset['count']}, got {used[name]}",
             )
-        check(used[name] or asset.get("optional") or asset.get("count") == 0, f"unused asset {name}")
+        check(
+            used[name] or asset.get("optional") or asset.get("count") == 0, f"unused asset {name}"
+        )
     plan["bindings"] = bindings
+    from originals import original_guard
+
+    original_guard(plan, root, art, raw, evidence)
     # Reusable settings are distinct from figure-specific measurements and the QA record.
     native = [item for record in evidence for item in record["native_instances"]]
     atlas = {
@@ -501,13 +624,16 @@ def build(plan, root, art, *, engine="auto", probe="off"):
         add(plan["config"], json_bytes(plan), ".json")
     ledger = {
         "schema": VERSION,
+        "series_review": review_series(evidence),
         "figures": evidence,
         "assets": atlas,
         "term_counts": dict(terms_used),
         "style": sources["style"],
         "roles": active.get("roles", {}),
         "model_use": plan.get("model_use"),
-        "files": {name: {"bytes": len(buf), "sha256": digest(buf)} for name, buf in artifacts.items()},
+        "files": {
+            name: {"bytes": len(buf), "sha256": digest(buf)} for name, buf in artifacts.items()
+        },
     }
     return artifacts, ledger, plan
 
@@ -524,7 +650,9 @@ def check_stage(stage, ledger, *, strict=True):
     for item, metadata in ledger["files"].items():
         file = under(stage, item)
         check(
-            file.is_file() and not file.is_symlink() and digest(file.read_bytes()) == metadata["sha256"],
+            file.is_file()
+            and not file.is_symlink()
+            and digest(file.read_bytes()) == metadata["sha256"],
             f"missing, changed or stale {item}",
         )
         if item.lower().endswith(".svg"):
@@ -556,6 +684,11 @@ def main():
         p.add_argument("--recipe", help="save the full locked recipe outside the draft")
         p.add_argument("--engine", default="auto")
         p.add_argument("--probe", action="store_true", help="test each placed element by ablation")
+        p.add_argument(
+            "--check-series",
+            action="store_true",
+            help="stop on cross-figure appearance or mapping warnings",
+        )
     args = parser.parse_args()
     if args.action == "scan":
         inventory = scan(args.input)
@@ -588,7 +721,10 @@ def main():
         )
         check(path != Path(args.plan).resolve(), "do not overwrite the source plan")
     if args.action == "build":
-        check(not stage.exists() or not any(stage.iterdir()), "use an empty new draft for every build")
+        check(
+            not stage.exists() or not any(stage.iterdir()),
+            "use an empty new draft for every build",
+        )
     files, ledger, locked = build(
         read_json(args.plan),
         args.input,
@@ -596,6 +732,20 @@ def main():
         engine=args.engine,
         probe="on" if args.probe else "off",
     )
+    for issue in ledger["series_review"][:20]:
+        print("Review:", issue, file=sys.stderr)
+    if args.check_series:
+        check(not ledger["series_review"], "review or repair inconsistent artwork before delivery")
+        from sight import verify_pixels
+
+        for rec in ledger["figures"]:
+            png = files.get(rec.get("png"))
+            opts = (
+                {"preview": {"width": rec["px"][0], "height": rec["px"][1]}}
+                if rec.get("px")
+                else {}
+            )
+            rec["visual_readback"] = verify_pixels(files[rec["svg"]], png, args.engine, guide=opts)
     if args.action == "build":
         for name, blob in files.items():
             path = under(stage, name)

@@ -27,7 +27,13 @@ JSON_KEYS = {
     "required_result_keys",
     "required_json_fields",
 }
-FILES = {"required_files", "required_artifacts", "expected_files", "output_files", "required_paths"}
+FILES = {
+    "required_files",
+    "required_artifacts",
+    "expected_files",
+    "output_files",
+    "required_paths",
+}
 SCHEMAS = {"result_schema", "result_json_schema", "json_schema", "schema"}
 NESTED = {"result_json", "result.json", "result", "metadata"}
 TYPES = {
@@ -136,7 +142,10 @@ def validate_schema(value, spec, notes):
         if isinstance(node, dict):
             for k, v in node.items():
                 if k in {"$ref", "$dynamicRef", "$recursiveRef"}:
-                    check(isinstance(v, str) and v.startswith("#"), "only local schema refs supported")
+                    check(
+                        isinstance(v, str) and v.startswith("#"),
+                        "only local schema refs supported",
+                    )
                 no_remote(v)
         elif isinstance(node, list):
             for child in node:
@@ -205,7 +214,10 @@ def check_pairs(result, ledger, pair_fields=None, id_field=None):
         left, right = pair_fields
         svgs, pngs = get_all(result, left), get_all(result, right)
         ids = get_all(result, id_field) if id_field else [None] * len(svgs)
-        check(len(svgs) == len(pngs) == len(ids) == len(planned), "figure pair count differs from plan")
+        check(
+            len(svgs) == len(pngs) == len(ids) == len(planned),
+            "figure pair count differs from plan",
+        )
         for s, p, i in zip(svgs, pngs, ids):
             one(s, p, i)
         check(confirmed == set(planned), "duplicate or missing figure pairs")
@@ -225,6 +237,35 @@ def check_contract(case, result, names, *, required=(), file_fields=()):
         "case_id must match the input, including its type",
     )
     contract = case.get("output_contract")
+    for key in [
+        "config",
+        "style_config",
+        "mapping",
+        "asset_mapping",
+        "asset_map",
+        "style_path",
+        "mapping_path",
+    ]:
+        val = result.get(key)
+        if not isinstance(val, str):
+            continue
+        ref = relative(val)
+        check(
+            ref in names
+            and Path(ref).suffix.lower()
+            in {".json", ".yaml", ".yml", ".toml", ".csv", ".txt", ".css"},
+            f"wrong reference for {key}: {val!r}",
+        )
+        stem = Path(ref).stem.lower()
+        check(
+            not (
+                key in {"config", "style_config", "style_path"}
+                and stem in {"map", "mapping", "asset_mapping", "assets_map"}
+                and "mapping" in result
+                and result.get("mapping") != val
+            ),
+            f"config points at mapping: {val}",
+        )
     notes, fields, files, schemas = set(), set(required), set(), []
     files.add("result.json")
 
@@ -241,7 +282,9 @@ def check_contract(case, result, names, *, required=(), file_fields=()):
                 continue
             if isinstance(item, dict):
                 candidate = (
-                    ("path", "filename", "file", "name") if is_file else ("field", "key", "name", "path")
+                    ("path", "filename", "file", "name")
+                    if is_file
+                    else ("field", "key", "name", "path")
                 )
                 item = next((item[c] for c in candidate if c in item), None)
             if not isinstance(item, str) or not item:
@@ -366,7 +409,8 @@ def deliver(bundle, output):
     existing = {f.relative_to(path).as_posix() for f in path.rglob("*") if f.is_file()}
     check(not any(f.is_symlink() for f in path.rglob("*")), "output contains symlinks")
     check(
-        existing <= set(bundle), f"unexpected existing outputs {existing - set(bundle)}; inspect first"
+        existing <= set(bundle),
+        f"unexpected existing outputs {existing - set(bundle)}; inspect first",
     )
     for name in existing:
         check(
@@ -389,7 +433,9 @@ def main():
     parser.add_argument("--stage", default="draft")
     parser.add_argument("--report", default="audit.json")
     parser.add_argument("--result", default="result.json")
-    parser.add_argument("--extra", action="append", default=[], help="case-specific extra file in draft")
+    parser.add_argument(
+        "--extra", action="append", default=[], help="case-specific extra file in draft"
+    )
     parser.add_argument(
         "--require",
         action="append",
