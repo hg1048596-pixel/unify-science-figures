@@ -161,7 +161,7 @@ def destinations(case, rows, guide):
         isinstance(contract, dict) and "case_id" in case,
         "read case_id and output_contract",
     )
-    files, fields, schemas, _ = requirements(contract)
+    files, fields, schemas, review = requirements(contract)
     files.remove("result.json")
     schema = output_shape(fields, schemas[0][1] if schemas else None)
     roles = required_roles(schema, guide)
@@ -197,7 +197,7 @@ def destinations(case, rows, guide):
                 ]
                 if len(found) == 1:
                     selected = found[0]
-                elif not found and len(names) == len(rows):
+                elif not found and len(names) == len(rows) == 1:
                     selected = names[i]
                 else:
                     raise ValueError(f"declare paths for {row['id']} and {ext}")
@@ -242,6 +242,7 @@ def destinations(case, rows, guide):
         f"extra required files need case-specific support: {sorted(set(files) - set(deliveries))}",
     )
     return {
+        "contract_review": sorted(review),
         "rows": rows,
         "config": config,
         "mapping": mapping,

@@ -10,7 +10,7 @@ import tempfile
 from collections import Counter
 from pathlib import Path
 
-from appearance import local_patch, prop, target_scale
+from appearance import local_patch, ordinary_run, prop, target_scale
 from branches import apply_shared
 from contract import expected_result, spec, working_set
 from deliver import deliver
@@ -18,6 +18,7 @@ from labels import standardize
 from masters import extract
 from originals import (
     art_map,
+    bind_legend,
     check_scientific_palette,
     coded,
     flow,
@@ -55,14 +56,17 @@ from svgkit import (
     xml,
 )
 from svgroute import geometry_policy
+from task_rules import generation_requirement, preview_guide, verify_call
 
 FORMAT = PROFILE
 
 
 def slot_box(ix, e, opts, adapter):
-    pos = opts.get("box", adapter.get("icon_boxes", {}).get(ix.key(e)))
-    if not pos and e.get("data-box"):
-        pos = e.get("data-box").replace(",", " ").split()
+    pos = (
+        opts.get("box")
+        or adapter.get("icon_boxes", {}).get(ix.key(e))
+        or e.get("data-box")
+    )
     if not pos and tag(e) == "g":
         pos = adapter.get("glyph_box")
     try:
@@ -147,56 +151,18 @@ def profile_for(root, c, guide, art=None):
         masters[key] = asset_record(
             blob, ev["file"], "generated", receipt=ev["event_id"]
         )
-    chosen = guide.get("master_panels", {})
-    check(
-        not set(chosen).intersection(bindings),
-        "a panel cannot override supplied or generated assets",
-    )
+    from authorized_art import choose_sources, collect
+
+    candidates = {}
     native = {}
     occurrences = []
     graphs = []
     for row in c["rows"]:
         ix = source_tree(under(root, row["src"]), row["id"], guide, style, terms)
         roles_in = layout(ix, guide)
+        bind_legend(ix, roles_in, str(row["id"]), terms, guide)
         hits = identify(ix, roles_in, terms, str(row["id"]), guide, bindings)
-        for e, stage, label, info in hits:
-            if stage in bindings or (
-                stage in chosen and str(chosen[stage]) != str(row["id"])
-            ):
-                continue
-            check(
-                roles_in[e] == "icon" or info.get("approved_master"),
-                f"{stage!r} has no approved artwork. Link the correct source.",
-            )
-            box = slot_box(ix, e, info, guide)
-            raw = extract(
-                xml(ix.root),
-                {"select": ix.key(e), "viewBox": box},
-            )
-            vector = tree(raw)
-            if roles.get("icon"):
-                for part in vector.nodes:
-                    if tag(part) in {
-                        "rect",
-                        "path",
-                        "circle",
-                        "ellipse",
-                        "polygon",
-                        "line",
-                        "polyline",
-                    }:
-                        patch = style_for(vector, part, "icon", roles)
-                        if patch:
-                            paint(part, patch)
-            blob = xml(vector.root)
-            key = "master-" + digest(blob)[:14]
-            bindings[stage] = key
-            masters[key] = asset_record(
-                blob,
-                key + ".svg",
-                "extracted",
-                basis={"src": row["src"], "selector": ix.key(e), "box": box},
-            )
+        collect(candidates, row, ix, roles_in, hits)
         start = len(occurrences)
         for name, record in native_map(
             ix, roles_in, terms, row["id"], guide, occurrences
@@ -208,7 +174,38 @@ def profile_for(root, c, guide, art=None):
         graphs.append(
             graph(ix, roles_in, row["id"], occurrences[start:], hits, terms, guide)
         )
-    check(set(chosen) <= set(bindings), "missing requested reference panel or icon")
+    chosen = choose_sources(
+        root, c["case"], c["rows"], guide, bindings, candidates, slot_box
+    )
+    for stage, source in sorted(chosen.items()):
+        basis = source.basis(guide, slot_box)
+        raw = extract(
+            xml(source.ix.root),
+            {"select": source.selector, "viewBox": basis["box"]},
+        )
+        vector = tree(raw)
+        if roles.get("icon"):
+            for part in vector.nodes:
+                if tag(part) in {
+                    "rect",
+                    "path",
+                    "circle",
+                    "ellipse",
+                    "polygon",
+                    "line",
+                    "polyline",
+                }:
+                    patch = style_for(vector, part, "icon", roles)
+                    if patch:
+                        paint(part, patch)
+        blob = xml(vector.root)
+        key = "master-" + digest(blob)[:14]
+        if key in masters:
+            # Identical artwork can have independent approval records.
+            key += "-" + digest(stage.encode())[:12]
+        check(key not in masters, "ambiguous master key")
+        bindings[stage] = key
+        masters[key] = asset_record(blob, key + ".svg", "extracted", basis=basis)
     opts = role_options(style, guide)
     return {
         "schema": FORMAT,
@@ -243,6 +240,7 @@ def redraw(file, ident, profile, guide, engine, png=True):
     roles = layout(ix, guide)
     bindings = profile["stage_to_asset"]
     terms = profile["terms"]
+    bind_legend(ix, roles, str(ident), terms, guide, profile)
     hits = identify(ix, roles, terms, str(ident), guide, bindings)
     native = []
     native_map(ix, roles, terms, ident, guide, native)
@@ -298,11 +296,12 @@ def redraw(file, ident, profile, guide, engine, png=True):
                         k: v
                         for k, v in patch.items()
                         if prop(span, k) is not None
-                        and k in ("fill", "font-family", "font-weight")
+                        and (k in ("fill", "font-family", "font-weight")
+                             or (k == "font-size" and ordinary_run(ix, span)))
                         and (k != "fill" or not coded(ix, span) or span in overrides)
                     }
                     if updates:
-                        paint(span, updates)
+                        paint(span, local_patch(ix, span, updates, space, None))
     used = []
     for number, (e, stage, label, info) in enumerate(hits, 1):
         check(stage in bindings, f"unrecognized stage {stage}. Confirm new master.")
@@ -372,7 +371,11 @@ def page_index(rows, files):
 
 
 def generate(root, c, guide, art, engine, *, draft=False):
+    guide = preview_guide(c["case"], guide)
+    reference = None if draft else verify_call(root, c["case"], guide, art)
     p = profile_for(root, c, guide, art)
+    if reference:
+        p["reference_trial"] = reference
     files = {}
     rows = []
     for row in c["rows"]:
@@ -452,6 +455,10 @@ def generate(root, c, guide, art, engine, *, draft=False):
 def extend(args):
     """Process one supplied SVG against a delivered profile and compare with its history."""
     p = read_json(args.profile)
+    if str(p.get("schema", "")).startswith("station"):
+        import station
+        if p["schema"] == station.SCHEMA:
+            return station.extend(args, p)
     check(p.get("schema") in READABLE, "expected a portable series profile")
     from inspect_series import validate_portable
 
@@ -469,6 +476,7 @@ def extend(args):
             "extend only accepts source locators",
         )
         guide.update(change)
+    guide["_reuse_palette"] = True
     original = Path(args.source).read_bytes()
     receipt = classify(p, original)
     if getattr(args, "require_distinct", False):
@@ -481,6 +489,7 @@ def extend(args):
         )
     ix = source_tree(Path(args.source), args.id, guide, p["style"], p["terms"])
     roles = layout(ix, guide)
+    bind_legend(ix, roles, str(args.id), p["terms"], guide, p)
     fresh = []
     shapes = native_map(ix, roles, p["terms"], args.id, guide, fresh)
     check_scientific_palette(p, fresh)
@@ -574,6 +583,11 @@ def main():
     check(not a.require_distinct, "--require-distinct is only for extend")
     guide = read_json(a.adapt) if a.adapt else {}
     a.work.mkdir(parents=True, exist_ok=True)
+    case = read_json(under(a.input, "case.json"))
+    if isinstance(case.get("style"), dict) and a.action in ("run", "inspect", "verify"):
+        import station
+        if station.supports(case):
+            return station.process(a, case, guide)
     if a.action == "inspect":
         from series import scan
         from sources import describe
@@ -582,6 +596,12 @@ def main():
         case = read_json(under(a.input, "case.json"))
         write_json(a.work / "style_review.json", describe(a.input, case, guide))
         c = spec(a.input, guide)
+        preview_guide(case, guide)
+        c["generation_requirement"] = generation_requirement(a.input, case)
+        try:
+            expected_result(c, guide)
+        except (ValueError, KeyError, TypeError) as err:
+            c["contract_review"].append(str(err))
         print(
             json.dumps(
                 {k: v for k, v in c.items() if k not in {"case", "schema"}},
@@ -631,6 +651,8 @@ def main():
         return
     c = spec(a.input, guide)
     if a.action == "run":
+        check(not c["contract_review"], f"unresolved output rules: {c['contract_review']}")
+        expected_result(c, guide)
         files = generate(a.input, c, guide, a.art, a.engine)
         with tempfile.TemporaryDirectory(dir=a.work) as temp:
             draft = Path(temp) / "draft"

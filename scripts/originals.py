@@ -46,14 +46,14 @@ ROLE = {
     "node": "node station stage process step module card",
     "frame": "frame box panel node-box node-bg stage-box container node-shape",
     "slot": "slot icon-slot placeholder asset-slot",
-    "icon": "icon glyph symbol pictogram",
+    "icon": "icon glyph symbol pictogram artwork",
     "route": "edge link line route connector connection arrow flow flow-line",
     "paper": "bg background paper canvas",
     "accent": "rule accent accent-line",
 }
 STYLE_KEYS = {
     "label.font-family": "typography.font_family typography.family fonts.family font.family type.family font_family fontFamily font",
-    "label.font-size": "typography.font_size typography.font_size_px typography.size typography.label_size type.label_px font.size font_size fontSize label_size label_font_size font_size_px label",
+    "label.font-size": "typography.label_size type.label_px label_size label_font_size typography.font_size typography.font_size_px typography.size typography.size_px font.size_px font.size font_size fontSize font_size_px label",
     "label.font-weight": "typography.weight font.weight font_weight fontWeight",
     "label.fill": "colors.ink colors.text colors.text_color palette.text palette.ink palette.label text_color font_color label_color ink text",
     "heading.font-size": "type.heading_px typography.title_size title_font_size heading_size title_size",
@@ -61,11 +61,11 @@ STYLE_KEYS = {
     "note.fill": "colors.muted palette.muted note_color",
     "kicker.fill": "colors.teal accent",
     "frame.fill": "colors.pale colors.node_fill colors.node palette.node_fill palette.fill palette.node palette.surface node_fill nodeFill box_fill fill surface",
-    "frame.stroke": "colors.line colors.node_stroke palette.node_stroke palette.stroke palette.outline palette.border colors.border stroke_color node_stroke nodeStroke border_color box_stroke outline",
+    "frame.stroke": "node_border_color node_stroke border_color box_stroke colors.node_stroke palette.node_stroke palette.stroke palette.outline palette.border colors.border colors.line stroke_color outline",
     "frame.stroke-width": "node_stroke_width border_width stroke_width_px stroke_width strokeWidth line_width",
     "frame.rx": "radius corner_radius corner_radius_px border_radius node_radius node_rx",
     "route.stroke": "colors.teal colors.arrow colors.edge palette.arrow palette.connector palette.edge palette.line arrow_color connector_color edge_color line_color arrow_stroke line",
-    "route.stroke-width": "arrow_width edge_width stroke_width_px stroke_width strokeWidth line_width",
+    "route.stroke-width": "arrow_width_px arrow_width edge_width_px edge_width connector_width_px connector_width route_width_px line_width_px line_width stroke_width_px stroke_width",
     "paper.fill": "colors.paper colors.background palette.background background background_color paper",
 }
 PROPS = {
@@ -119,6 +119,16 @@ def style_leaf(raw, path):
 def read_style(raw, aliases=None):
     """Only scalar source leaves can set paint. Unknown keys remain in the profile for review."""
     roles = {}
+    for field, keys in (
+        ("frame.stroke", ("node_border_color", "node_stroke", "border_color", "box_stroke")),
+        ("route.stroke-width", ("arrow_width", "arrow_width_px", "edge_width", "edge_width_px")),
+    ):
+        values = [style_leaf(raw, k) for k in keys]
+        values = [v for v in values if v is not None]
+        check(not values or all(v == values[0] for v in values),
+              f"conflicting source values for {field}. Resolve using the task instructions")
+    if type(raw.get("color")) is str:
+        check("color" in (aliases or {}).values(), "map unscoped color to the correct role")
     for field, candidates in STYLE_KEYS.items():
         r, k = field.split(".")
         for path in candidates.split():
@@ -128,6 +138,12 @@ def read_style(raw, aliases=None):
                     continue
                 roles.setdefault(r, {})[k] = v
                 break
+    # Older styles give a numeric connector weight under "stroke". Never
+    # reinterpret stroke colours as lengths, or override a named width.
+    stroke = raw.get("stroke")
+    if type(stroke) in (int, float) and 0 < stroke < float("inf"):
+        roles.setdefault("route", {}).setdefault("stroke-width", stroke)
+    direct = {}
     for base in [raw, raw.get("styles", {}), raw.get("roles", {})]:
         if not isinstance(base, dict):
             continue
@@ -161,6 +177,9 @@ def read_style(raw, aliases=None):
                     "radius": "rx",
                     "family": "font-family",
                     "size": "font-size",
+                    "size-px": "font-size",
+                    "arrow-width-px": "stroke-width",
+                    "line-width-px": "stroke-width",
                     "weight": "font-weight",
                 }.get(key, key)
                 if (
@@ -168,16 +187,19 @@ def read_style(raw, aliases=None):
                     and isinstance(v, (str, int, float))
                     and not isinstance(v, bool)
                 ):
+                    check(direct.setdefault((name, key), v) == v,
+                          f"conflicting explicit style for {name}.{key}")
                     roles.setdefault(name, {})[key] = v
     for key, path in (aliases or {}).items():
         role, propname = key.split(".")
         value = dotted(raw, path)
         check(
-            propname in PROPS and isinstance(value, (str, int, float)),
+            role in set(ROLE) | {"tip"} and propname in PROPS and type(value) in (str, int, float),
             f"missing style leaf {path}",
         )
-        prior = roles.setdefault(role, {}).setdefault(propname, value)
-        check(prior == value, f"ambiguous style for {key}")
+        check(direct.get((role, propname), value) == value,
+              f"source mapping contradicts explicit {key}")
+        roles.setdefault(role, {})[propname] = value
     for k in ["note", "heading", "kicker"]:
         if roles.get("label"):
             roles[k] = {**roles["label"], **roles.get(k, {})}
@@ -193,6 +215,14 @@ def read_style(raw, aliases=None):
         roles.setdefault("tip", {}).setdefault("fill", edge)
         roles.setdefault("accent", {}).setdefault("stroke", edge)
     return roles
+
+
+def stage_field(item):
+    check(isinstance(item, dict), "expected an asset record")
+    names = [item[k] for k in ("stage", "stageName", "stage_id", "stageId", "stage_name")
+             if k in item]
+    check(not names or all(k == names[0] for k in names), "conflicting stage identifiers")
+    return names[0] if names else item.get("object", item.get("label"))
 
 
 def art_map(raw):
@@ -244,13 +274,13 @@ def art_map(raw):
                 if isinstance(v, str):
                     files[k] = v
                 elif isinstance(v, dict):
-                    add(v.get("stage", v.get("stage_id")), dict(v, asset_id=k))
+                    add(stage_field(v), dict(v, asset_id=k))
         elif isinstance(assets, list):
             for item in assets:
                 if isinstance(item, dict):
-                    add(
-                        item.get("stage", item.get("stage_id", item.get("label"))), item
-                    )
+                    add(stage_field(item), item)
+                else:
+                    raise ValueError("expected an asset record")
         m = next(
             (
                 raw[k]
@@ -297,14 +327,7 @@ def art_map(raw):
             add(k, v)
     elif isinstance(m, list):
         for item in m:
-            key = next(
-                (
-                    item[k]
-                    for k in ("stage", "stage_id", "object", "label", "stage_name")
-                    if k in item
-                ),
-                None,
-            )
+            key = stage_field(item)
             check(key is not None, "missing mapped stage")
             add(key, item)
     check(pairs, "no asset assignments could be read")
@@ -314,33 +337,72 @@ def art_map(raw):
 def term_rows(path):
     if not path:
         return []
+    # An unrecognised column may restrict a substitution. Never discard it.
+    aliases = {
+        "from": "old from source original raw variant oldterm sourceterm alias before 原词 原术语 原始术语 旧术语",
+        "to": "new to target canonical preferred standard newterm targetterm replacement after standardterm 标准术语 规范词 规范术语 新术语 标准词",
+        "scope": "scope role textrole 作用域 适用范围 范围 角色 文本角色 限定角色 适用角色",
+        "figure": (
+            "figure figureid figureno figurenum figurenumber fig figid figno fignum fignumber "
+            "panel panelid panelno page pageid pageno figureids figures "
+            "图号 图编号 图序号 图id 图件编号 限定图号 适用图号 页号 页面编号 子图号 图序 图索引"
+        ),
+        "note": "note notes comment comments remark remarks 备注 说明",
+    }
+    fields = {key: field for field, keys in aliases.items() for key in keys.split()}
     with path.open(encoding="utf-8-sig", newline="") as f:
         head = f.readline()
         f.seek(0)
-        rows = csv.DictReader(f, delimiter="\t" if "\t" in head else ",")
-        cols = {k.lower().strip(): k for k in rows.fieldnames or ()}
-
-        def pick(s):
-            return next((cols[k] for k in s.split() if k in cols), None)
-
-        a = pick(
-            "old from source original raw variant old_term source_term alias before 原词 原术语"
-        )
-        b = pick(
-            "new to target canonical preferred standard new_term target_term replacement after standard_term 标准术语 规范词"
-        )
-        check(a and b, "unrecognized terminology columns")
+        rows = csv.reader(f, delimiter="\t" if "\t" in head else ",", strict=True)
+        columns = []
+        for name in next(rows, []):
+            key = re.sub(r"[\s_-]", "", unicodedata.normalize("NFKC", name).casefold())
+            field = fields.get(key)
+            check(field, f"unknown terminology column {name!r}. Confirm its scope.")
+            check(field not in columns, f"duplicate terminology column {name!r}")
+            columns.append(field)
+        check({"from", "to"} <= set(columns), "unrecognized terminology columns")
         items = []
-        for row in rows:
-            check(row[a] and row[b], "empty terminology row")
-            items.append(
-                {
-                    "from": row[a],
-                    "to": row[b],
-                    "scope": row.get(pick("scope role"), "") or "",
-                    "figure": row.get(pick("figure figure_id panel"), "") or "",
-                }
+        for values in rows:
+            if not values:
+                continue
+            where = f"{path}:{rows.line_num}"
+            check(len(values) == len(columns), f"{where}: missing or extra term field")
+            row = dict(zip(columns, values))
+            check(row["from"].strip() and row["to"].strip(), f"{where}: empty term")
+            for key in ("scope", "figure"):
+                check(not row.get(key) or row[key].strip(), f"{where}: whitespace-only {key}")
+            scope = row.get("scope", "").strip().casefold()
+            scope = {
+                "节点": "label",
+                "标签": "label",
+                "节点标签": "label",
+                "标题": "heading",
+                "注释": "note",
+                "图例": "legend",
+                "全局": "global",
+                "全部": "all",
+                "文本": "text",
+                "title": "heading",
+                "caption": "note",
+            }.get(scope, scope)
+            check(
+                scope in {"", "*", "any", "all", "global", "text", "label", "heading",
+                          "legend", "note", "kicker", "node", "stage", "node_label",
+                          "node-label", "labels"},
+                f"{where}: unknown term scope {scope!r}",
             )
+            figure = row.get("figure", "").strip()
+            # Expand lists once so saved terms keep exact, case-sensitive IDs.
+            ids = [v.strip() for v in re.split(r"[,，;；、|]", figure)]
+            check(
+                len(ids) == 1 or (all(ids) and "*" not in ids),
+                f"{where}: ambiguous figure list {figure!r}",
+            )
+            for ident in ids:
+                items.append(
+                    {"from": row["from"], "to": row["to"], "scope": scope, "figure": ident}
+                )
         return items
 
 
@@ -657,6 +719,37 @@ def in_legend(ix, e):
     return False
 
 
+def local_artwork(ix, e):
+    """A generic artwork layer may contain a whole diagram. Select only a local glyph."""
+    named = names(e)
+    if "artwork" not in named and matches(e, "icon"):
+        return True
+    if not (
+        named.intersection({"artwork", "pictograph", "icon-art", "symbol-set"})
+        or (tag(e) == "g" and e.get("data-box"))
+    ):
+        return False
+    if not (
+        ("artwork" in named and e.get("data-box"))
+        or any(
+            e.get(k)
+            for k in (*STAGE_ATTR, "data-node", "data-label-id", "aria-labelledby")
+        )
+        or any(
+            matches(p, "node") or any(p.get(k) for k in STAGE_ATTR)
+            for p in ix.ancestors(e)
+        )
+    ):
+        return False
+    return not any(
+        tag(obj) in {"text", "textPath", "tspan"}
+        or obj.get("data-from")
+        or obj.get("data-to")
+        or any(matches(obj, name) for name in ("node", "frame", "route", "legend"))
+        for obj in e.iter()
+    )
+
+
 def role_of(ix, e):
     t = tag(e)
     if any(tag(x) == "marker" for x in ix.ancestors(e)):
@@ -689,9 +782,13 @@ def role_of(ix, e):
         in {"rect", "path", "circle", "ellipse", "g", "use", "image", "polygon", "svg"}
         and e is not ix.root
     ):
-        if matches(e, "slot") or e.get("data-slot"):
+        if (
+            matches(e, "slot")
+            or e.get("data-slot")
+            or e.get("data-placeholder") in {"true", "1"}
+        ):
             return "slot"
-        if matches(e, "icon"):
+        if local_artwork(ix, e):
             return "icon"
         if (matches(e, "frame") and t != "g") or (t != "g" and matches(e, "node")):
             return "frame"
@@ -770,6 +867,12 @@ def layout(ix, guide):
         "#" + e.get("data-label-id", "").lstrip("#")
         for e in ix.nodes
         if e.get("data-label-id")
+    )
+    linked.update(
+        "#" + name.lstrip("#")
+        for e, role in roles.items()
+        if role in {"icon", "slot"}
+        for name in e.get("aria-labelledby", "").split()
     )
     for e, k in list(roles.items()):
         if (
@@ -936,7 +1039,13 @@ def identify(ix, roles, terms, fig_id, guide, bindings):
             continue
         info = guide.get("instances", {}).get(fig_id, {}).get(ix.key(e), {})
         group = next((a for a in ix.ancestors(e) if roles.get(a) == "node"), None)
-        attached = [v for v in labels if group is not None and v in group.iter()]
+        attached = [
+            v
+            for v in labels
+            if group is not None
+            and next((a for a in ix.ancestors(v) if roles.get(a) == "node"), None)
+            is group
+        ]
         signals = []
         if len(attached) == 1:
             signals.append(attached[0])
@@ -1062,8 +1171,17 @@ SCIENTIFIC = (
 )
 
 
+def bind_legend(ix, roles, ident, terms, guide, profile=None):
+    """Use the same structural swatch/label associations as the graph reader."""
+    from legend import bind
+
+    bind(ix, roles, ident, terms, guide, profile)
+
+
 def coded(ix, e):
-    return any(any(obj.get(k) for k in SCIENTIFIC) for obj in [e, *ix.ancestors(e)])
+    return e in getattr(ix, "legend_states", {}) or any(
+        any(obj.get(k) for k in SCIENTIFIC) for obj in [e, *ix.ancestors(e)]
+    )
 
 
 def encoding(ix, element, linked_state=None, context=None):
@@ -1074,6 +1192,8 @@ def encoding(ix, element, linked_state=None, context=None):
         for key in SCIENTIFIC
         if any(o.get(key) for o in chain)
     }
+    if not state:
+        state.update(getattr(ix, "legend_states", {}).get(element, {}))
     for k, v in (linked_state or {}).items():
         check(
             state.setdefault(k, v) == v,
@@ -1181,6 +1301,10 @@ def _state_colors(rule):
 
 def authorized_frame_transition(profile, stage, enc):
     """Cross-stage reuse needs a global declaration and primary evidence at both ends."""
+    if "legend-label" in enc["state"] and profile.get("schema") == "series-profile/4":
+        from legend import confirmed_transition
+
+        return confirmed_transition(profile, stage, enc)
     states = profile.get("style", {}).get("states")
     target = enc["state"].get("data-state")
     if (
@@ -1268,8 +1392,9 @@ def check_scientific_palette(profile, fresh):
 
 
 def label_backing(ix, e, attrs):
-    if "stroke" in attrs or not any(
-        any(o.get(k) for k in SCIENTIFIC) for o in ix.nodes
+    if "stroke" in attrs or not (
+        getattr(ix, "legend_states", {})
+        or any(any(o.get(k) for k in SCIENTIFIC) for o in ix.nodes)
     ):
         return
     from PIL import ImageColor
@@ -1283,7 +1408,7 @@ def label_backing(ix, e, attrs):
         if not linked or linked[0] != ix.key(e):
             continue
         try:
-            a = luminance(ImageColor.getrgb(prop(rect, "fill", "white"))[:3])
+            a = luminance(ImageColor.getrgb(paint_values(ix, rect)["fill"])[:3])
             b = luminance(
                 ImageColor.getrgb(attrs.get("fill", prop(e, "fill", "black")))[:3]
             )

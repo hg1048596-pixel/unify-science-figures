@@ -8,13 +8,14 @@ import math
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from appearance import SIZES, measure, prop, target_scale
+from appearance import SIZES, measure, ordinary_run, prop, target_scale
 from branches import verify_shared
 from contract import expected_result, spec
 from deliver import check_contract
 from masters import extract
 from originals import (
     art_map,
+    bind_legend,
     coded,
     flow,
     identify,
@@ -22,6 +23,7 @@ from originals import (
     native_map,
     read_style,
     scientific_palette,
+    stage_field,
     state_overrides,
     style_for,
     term_rows,
@@ -52,6 +54,7 @@ from svgkit import (
     xml,
 )
 from svgroute import canonical_d, geometry_policy
+from task_rules import check_previews, preview_guide, verify_call
 
 
 def compare(actual, expected, where):
@@ -105,6 +108,8 @@ def certify_art(root, profile, guide, rows, art):
         "profile contradicts original asset map",
     )
     bindings, paths = art_map(read_json(provided)) if provided else ({}, {})
+    from authorized_art import verify_sources
+    verify_sources(root, rows, guide, profile, bindings)
     compare(profile["stage_to_asset"], bindings, "stage_to_asset")
     check(
         set(profile["masters"]) == set(profile["stage_to_asset"].values()),
@@ -384,6 +389,7 @@ def check_graph(source, svg, ident, p, guide):
     start = source_tree(source, ident, guide, p["style"], p["terms"])
     end = tree(svg)
     roles = layout(start, guide)
+    bind_legend(start, roles, str(ident), p["terms"], guide, p)
     v4 = p.get("schema") == PROFILE
     if v4:
         verify_shared(end, guide)
@@ -478,7 +484,8 @@ def check_graph(source, svg, ident, p, guide):
                 for k, v in style_for(
                     start, outer, roles[outer], p["roles"], overrides
                 ).items()
-                if k in ("font-family", "fill", "font-weight")
+                if (k in ("font-family", "fill", "font-weight")
+                    or (k == "font-size" and ordinary_run(start, a)))
                 and prop(a, k) is not None
                 and (k != "fill" or not coded(start, a) or a in overrides)
             }
@@ -589,6 +596,7 @@ def verify(root, out, guide=None, engine="auto", art=None):
     root, out = Path(root).resolve(), Path(out).resolve()
     guide = guide or {}
     c = spec(root, guide)
+    guide = preview_guide(c["case"], guide)
     check(not any(f.is_symlink() for f in out.rglob("*")), "no links in delivery")
     hashes = {
         f.relative_to(out).as_posix(): digest(f.read_bytes())
@@ -599,7 +607,8 @@ def verify(root, out, guide=None, engine="auto", art=None):
         set(hashes) == set(c["files"]) | {"result.json"}, "missing or unrequested files"
     )
     result = read_json(under(out, "result.json"))
-    status = check_contract(c["case"], result, set(hashes))
+    check_previews(c, lambda name: under(out, name).read_bytes())
+    status = check_contract(c["case"], result, set(hashes), preview_verified=True)
     check(
         not status["manual_review"], f"contract needs review: {status['manual_review']}"
     )
@@ -636,8 +645,8 @@ def verify(root, out, guide=None, engine="auto", art=None):
         "incorrect inventory",
     )
     check(
-        guide.get("generated") or not c["case"].get("requires_image_generation", False),
-        "required generation missing",
+        p.get("reference_trial") == verify_call(root, c["case"], guide, art),
+        "wrong reference trial status or evidence",
     )
     for obj in (atlas, p, result):
         if "model_use" in obj:
@@ -649,8 +658,10 @@ def verify(root, out, guide=None, engine="auto", art=None):
     located = []
     for r in c["rows"]:
         src = source_tree(under(root, r["src"]), r["id"], guide, style, terms)
+        source_roles = layout(src, guide)
+        bind_legend(src, source_roles, str(r["id"]), terms, guide, p)
         for stage, record in native_map(
-            src, layout(src, guide), terms, r["id"], guide
+            src, source_roles, terms, r["id"], guide
         ).items():
             check(
                 native.setdefault(stage, record) == record,
@@ -817,10 +828,12 @@ def enforce_counts(source, uses, case, native=()):
     # Check a catalogue total against all placements of the asset. A count on a
     # binding is narrower: another stage using the same file cannot satisfy it.
     def quantity(entry, asset, stage=None):
-        if not isinstance(entry, dict) or "count" not in entry:
+        if not isinstance(entry, dict) or not ("count" in entry or "quantity" in entry):
             return
-        panel = entry.get("figure_id", entry.get("figure", entry.get("panel")))
-        expected = entry["count"]
+        panel = entry.get("figure_id", entry.get("figureId", entry.get("figure", entry.get("panel"))))
+        expected = entry.get("count", entry.get("quantity"))
+        check(all(type(entry[k]) is int and entry[k] == expected for k in ("count", "quantity") if k in entry),
+              f"{asset}: conflicting or invalid quantity")
         got = sum(
             u["asset"] == asset
             and (panel is None or str(panel) == str(u["figure"]))
@@ -845,8 +858,8 @@ def enforce_counts(source, uses, case, native=()):
                 quantity(entry, key)
         elif isinstance(assets, list):
             for entry in assets:
-                if isinstance(entry, dict) and "count" in entry:
-                    stage = entry.get("stage", entry.get("label"))
+                if isinstance(entry, dict) and ("count" in entry or "quantity" in entry):
+                    stage = stage_field(entry)
                     asset = pairs.get(stage)
                     if not asset:
                         # Resolve a catalogue-only item with the same parser used
@@ -877,7 +890,7 @@ def enforce_counts(source, uses, case, native=()):
                 quantity(entry, pairs[stage], stage)
     elif isinstance(entries, list):
         for entry in entries:
-            if isinstance(entry, dict) and "count" in entry:
+            if isinstance(entry, dict) and ("count" in entry or "quantity" in entry):
                 stage, asset = next(iter(art_map([entry])[0].items()))
                 quantity(entry, asset, stage)
     for key in ("asset_counts", "stage_counts", "required_asset_counts"):

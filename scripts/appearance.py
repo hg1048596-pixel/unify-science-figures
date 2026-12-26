@@ -130,6 +130,31 @@ def local_patch(ix, el, patch, space, display_width):
     return {k: measure(k, v, 1 / scale) for k, v in patch.items()}
 
 
+def ordinary_run(ix, span):
+    """Apply the text size only to ordinary absolute-size runs.
+
+    A relative size or shifted baseline is meaningful for formulae. Inspect
+    enclosing runs as well, since CSS baseline-shift is not inherited.
+    """
+    for e in [span, *ix.ancestors(span)]:
+        if tag(e) == "text":
+            return True
+        if tag(e) != "tspan":
+            continue
+        if str(prop(e, "baseline-shift", "baseline")).strip().casefold() not in {
+            "baseline", "0", "0px", "0%", "normal"
+        } or prop(e, "dy") not in (None, "0", "0px"):
+            return False
+        if set(re.split(r"\s+", e.get("class", "").lower())) & {
+            "sub", "sup", "subscript", "superscript", "exponent", "index"
+        }:
+            return False
+        size = prop(e, "font-size")
+        if size is not None and not re.fullmatch(r"\s*(?:\d+(?:\.\d*)?|\.\d+)(?:px|pt)?\s*", str(size)):
+            return False
+    return False
+
+
 def use_target(ix, el):
     ref = el.get("href") or el.get("{" + XLINK + "}href", "")
     check(ref.startswith("#"), "resolve the local <use> target")

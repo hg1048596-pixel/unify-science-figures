@@ -79,6 +79,7 @@ def field_role(key):
         "style_config",
         "style_profile",
         "style_settings",
+        "theme",
         "series_config",
         "reuse_config",
         "style_configuration",
@@ -446,6 +447,13 @@ def file_entry(entry):
     }
 
 
+def preserve_order(note):
+    return (type(note) is str and re.fullmatch(
+        r"(?:(?:keep|preserve|maintain) (?:the )?(?:original|input)(?: figure| panel)? order|"
+        r"(?:保留|保持)(?:原始?|输入)(?:图号|图稿|图)?顺序)[.。]?",
+        " ".join(note.split()), re.I) is not None)
+
+
 def requirements(contract):
     """Use the same file/field classification for planning and for delivery."""
     notes, fields, files, schemas = set(), [], ["result.json"], []
@@ -495,7 +503,12 @@ def requirements(contract):
         if structured:
             schemas.append((path, obj))
         for key, val in obj.items():
-            if key in FILES:
+            if path == "output_contract" and key == "notes" and preserve_order(val):
+                continue
+            if path == "output_contract" and key == "preview_scale":
+                check(type(val) in (int, float) and 0 < val < float("inf"), "invalid preview scale")
+                continue
+            elif key in FILES:
                 collect(val, True, key)
             elif key in JSON_KEYS:
                 collect(val, False, key)
@@ -539,7 +552,7 @@ def field_values(result, path):
     return values
 
 
-def check_contract(case, result, names, *, required=(), file_fields=()):
+def check_contract(case, result, names, *, required=(), file_fields=(), preview_verified=False):
     check(
         isinstance(result, dict)
         and "case_id" in case
@@ -579,6 +592,22 @@ def check_contract(case, result, names, *, required=(), file_fields=()):
             f"config points at mapping: {val}",
         )
     paths, keys, schemas, notes = requirements(contract)
+    if isinstance(contract, dict) and "preview_scale" in contract and not preview_verified:
+        notes.add("verify actual PNG sizes against preview_scale")
+    if isinstance(contract, dict) and preserve_order(contract.get("notes")):
+        def ids(seq):
+            if not isinstance(seq, list) or not seq or any(not isinstance(row, dict) for row in seq):
+                return None
+            keys = [[v for k, v in row.items() if field_role(k) == "id"] for row in seq]
+            if any(len(v) != 1 or type(v[0]) not in (str, int) for v in keys):
+                return None
+            return [(type(v[0]), v[0]) for v in keys]
+        source = ids(case.get("figures", case.get("panels")))
+        actual = ids(result.get("figures", result.get("panels")))
+        if source is None or actual is None:
+            notes.add("check original figure order against input IDs")
+        else:
+            check(source == actual and len(source) == len(set(source)), "wrong original figure order")
     fields, files = set(keys) | set(required), set(paths)
     for _, schema in schemas:
         validate_schema(result, schema, notes)

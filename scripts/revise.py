@@ -16,6 +16,7 @@ from provenance import drawing
 from relations import palette
 from sight import verify_pixels
 from svgkit import check, digest, json_bytes, read_json, under
+from task_rules import check_previews
 
 
 def change(a):
@@ -153,7 +154,8 @@ def change(a):
     files[c["config"]] = json_bytes(p)
     idx = expected_result(c, guide)
     files["result.json"] = json_bytes(idx)
-    status = check_contract(case, idx, set(files))
+    check_previews(c, files.__getitem__)
+    status = check_contract(case, idx, set(files), preview_verified=True)
     check(
         not status["manual_review"],
         f"inspect the full contract: {status['manual_review']}",
